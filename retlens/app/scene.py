@@ -1571,7 +1571,7 @@ class MotionScene:
             key = os.path.normcase(os.path.abspath(solved))
             sk = self._solved_skeletons.pop(key, None)  # popped and put back: the newest stays last
             if sk is None:
-                sk = load_skeleton(solved, smpl_model_dir=self.opts.smpl_model_dir, props=False)
+                sk = load_skeleton(solved, smpl_model_dir=self.opts.smpl_model_dir)  # with its props: labelers use them
             self._solved_skeletons[key] = sk
             while len(self._solved_skeletons) > 4:
                 self._solved_skeletons.pop(next(iter(self._solved_skeletons)))

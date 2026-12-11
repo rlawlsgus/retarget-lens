@@ -523,7 +523,7 @@ def autolabel(args) -> dict:
                 if src is None:
                     raise ValueError("C3D에는 마커만 있습니다. 같은 촬영의 BVH·FBX·AMASS가 같은 폴더에 있어야 합니다")
                 row["solved_motion"] = src
-            lab = al.label_motion(load_skeleton(src, smpl_model_dir=_smpl(), props=False), rules)
+            lab = al.label_motion(load_skeleton(src, smpl_model_dir=_smpl()), rules)  # with its props: labelers use them
         except Exception as e:
             lab = motion_labels.MotionLabels(path=rules, error=_err(e),
                                              auto=checked["name"] or os.path.splitext(os.path.basename(rules))[0])
