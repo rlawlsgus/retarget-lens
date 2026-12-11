@@ -64,8 +64,11 @@ class Settings:
     gmt_dir: str = ""  # GMT folder (assets\pretrained_checkpoints\pretrained.pt); empty = the usual places
     api_enabled: bool = True  # the window's local HTTP API for AI agents (127.0.0.1 + token, retlens/app/api_server.py)
     api_port: int = 8765
-    label_rules: str = ""  # 자동 라벨 rule file (retlens.autolabel); empty = $RETLENS_LABEL_RULES
+    label_rules: str = ""  # 자동 라벨 rule file (retlens.autolabel); empty = $RETLENS_LABEL_RULES, else the bundled labeler
     check_updates: bool = True  # 시작할 때 업데이트 확인 (retlens.install, the packaged program only)
+    # 개발용: Isaac Sim (물리 모드 '보조 힘 (Isaac)', Isaac 녹화, its settings, checks and setup). Off: RetLens never
+    # mentions it; videos are MuJoCo's (retlens.video)
+    dev_isaac: bool = False
 
 
 def settings_path() -> str:
@@ -159,6 +162,19 @@ class Found:
     source: str = ""
     detail: str = ""
     problem: str = ""
+
+
+# ------------------------------------------------------------------------------ ffmpeg (동영상 저장's MP4)
+FFMPEG_DIRS = [r"C:\ffmpeg\bin"] if os.name == "nt" else []
+
+
+def find_ffmpeg() -> str | None:
+    """ffmpeg on PATH, else in the usual folder (C:\\ffmpeg\\bin); None: videos are written as GIFs."""
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    return next((os.path.join(d, exe) for d in FFMPEG_DIRS if os.path.isfile(os.path.join(d, exe))), None)
 
 
 # ------------------------------------------------------------------------------ Isaac Sim
@@ -495,9 +511,10 @@ def check_all(s: Settings | None = None) -> list[Check]:
                      "사람 모션(BVH·FBX·SMPL-X·C3D) 열기", "" if gmr else
                      "로봇 모델을 확인하세요" if custom else
                      "설치가 깨졌습니다. 프로그램을 다시 설치하세요" if paths.INSTALLED else "scripts\\install_gmr.ps1을 실행하세요"))
+    isaac = (("isaac", "Isaac Sim", find_isaac(s), "개발용: 물리 모드 '보조 힘 (Isaac)', Isaac 녹화",
+              "NVIDIA Isaac Sim을 설치하고 설치 폴더(python.bat이 있는 곳)를 지정하세요. NVIDIA RTX GPU가 필요합니다"),)
     for key, name, found, needed_for, hint in (
-            ("isaac", "Isaac Sim", find_isaac(s), "물리 모드 '보조 힘 (Isaac)', 동영상 저장",
-             "NVIDIA Isaac Sim을 설치하고 설치 폴더(python.bat이 있는 곳)를 지정하세요. NVIDIA RTX GPU가 필요합니다"),
+            *(isaac if s.dev_isaac else ()),
             ("blender", "Blender 4.5", find_blender(s), "FBX 파일 열기",
              "Blender 4.5 LTS를 설치(또는 압축 해제)하고 blender.exe를 지정하세요"),
             ("smpl", "SMPL-X 모델", find_smpl(s), "AMASS SMPL-X 파일 열기",
@@ -505,12 +522,13 @@ def check_all(s: Settings | None = None) -> list[Check]:
         detail = " · ".join(x for x in (found.detail, found.source) if x) if found.path else found.problem
         out.append(Check(key, name, found.path is not None, False, found.path or "", detail,
                          needed_for, "" if found.path else hint, URLS[key]))
-    usd = find_robot_usd(s)
-    out.append(Check("robot_usd", "로봇 USD (Isaac)", usd.path is not None, False, usd.path or "",
-                     " · ".join(x for x in (usd.detail, usd.source) if x) if usd.path is not None else usd.problem,
-                     "물리 모드 '보조 힘 (Isaac)', 동영상 저장", "" if usd.path is not None else
-                     "이 로봇의 USD 파일을 고르세요" if custom else
-                     "USD 파일을 고르거나 칸을 비워 NVIDIA 에셋 서버의 G1을 쓰세요"))
+    if s.dev_isaac:
+        usd = find_robot_usd(s)
+        out.append(Check("robot_usd", "로봇 USD (Isaac)", usd.path is not None, False, usd.path or "",
+                         " · ".join(x for x in (usd.detail, usd.source) if x) if usd.path is not None else usd.problem,
+                         "개발용: 물리 모드 '보조 힘 (Isaac)', Isaac 녹화", "" if usd.path is not None else
+                         "이 로봇의 USD 파일을 고르세요" if custom else
+                         "USD 파일을 고르거나 칸을 비워 NVIDIA 에셋 서버의 G1을 쓰세요"))
     gmt = find_gmt(s)  # the policy runs in numpy (retlens/gmt_policy.py): no PyTorch needed
     mujoco = importlib.util.find_spec("mujoco") is not None
     ok = gmt.path is not None and mujoco
@@ -521,16 +539,28 @@ def check_all(s: Settings | None = None) -> list[Check]:
                          "" if paths.INSTALLED else ", 또는 scripts\\install_gmt.ps1"), URLS["gmt"]))
     vd = video_dir(s)
     ok = _writable(vd)
-    out.append(Check("video", "동영상 저장 폴더", ok, False, vd, "", "동영상 저장", "" if ok else "쓸 수 있는 폴더를 지정하세요"))
+    ff = find_ffmpeg()
+    out.append(Check("video", "동영상 저장 폴더", ok, False, vd,
+                     f"MP4 (ffmpeg: {ff})" if ff else "ffmpeg가 없어 GIF로 저장합니다(처음 2분, 작은 크기)", "동영상 저장",
+                     "" if ok else "쓸 수 있는 폴더를 지정하세요"))
     libs = library_dirs(s)
     have = [d for d in libs if os.path.isdir(d)]
     out.append(Check("library", "모션 폴더", bool(have), False, "; ".join(libs), f"{len(have)}/{len(libs)}개 있음",
                      "프로젝트 패널 목록", "" if have else "모션 파일이 있는 폴더를 추가하세요 (열기 메뉴로 아무 파일이나 열 수도 있음)"))
     rules = s.label_rules or os.environ.get("RETLENS_LABEL_RULES", "")  # = retlens.autolabel.ENV
-    if rules:  # only once one is set: a rule file that was moved or deleted since
-        ok = os.path.isfile(rules)
-        out.append(Check("label_rules", "자동 라벨 규칙 파일", ok, False, rules, "" if ok else "파일이 없습니다",
-                         "자동 라벨", "" if ok else "인스펙터 > 라벨 > 규칙 파일...에서 다시 고르세요"))
+    if rules:  # only once one is set: a rule file that was moved or deleted since, or one that cannot be used
+        ok, detail, hint = os.path.isfile(rules), "", ""
+        if not ok:
+            detail, hint = "파일이 없습니다", "환경 설정이나 인스펙터 > 라벨 > 규칙 파일...에서 다시 고르세요"
+        else:
+            try:  # read and checked only: a labeler's code is not run here
+                from .autolabel import rules as rule_file
+
+                rule_file.load(rules)
+            except Exception as e:  # noqa: BLE001 - RuleError, or a file that cannot be read
+                ok, detail = False, f"쓸 수 없는 규칙 파일입니다: {e}"
+                hint = "규칙 파일 형식은 사용 설명서의 '자동 라벨'에 있습니다"
+        out.append(Check("label_rules", "자동 라벨 규칙 파일", ok, False, rules, detail, "자동 라벨", hint))
     path = settings_path()
     problem, unreadable = _problem[1:] if _problem[0] == path else ("", False)
     kept = _kept_aside if _kept_aside == path + ".broken" and os.path.isfile(_kept_aside) else ""

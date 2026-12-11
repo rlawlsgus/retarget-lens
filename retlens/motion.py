@@ -102,11 +102,14 @@ class RobotMotion:
     def duration(self) -> float:
         return self.num_frames / self.fps if self.fps > 0 else 0.0
 
-    def save_npz(self, path: str) -> None:
+    def save_npz(self, path: str, arrays: dict | None = None) -> None:
         """Write the project's canonical robot-motion file (with the robot's name and model digest
-        when known: meta["robot_ident"], retlens.robot_profile.RobotProfile.ident)."""
+        when known: meta["robot_ident"], retlens.robot_profile.RobotProfile.ident). arrays: more named
+        arrays in the same file (a simulated motion's signals, policy_replay.save_result); readers of the
+        motion ignore them."""
         ident = self.meta.get("robot_ident") or {}
-        extra = {f"robot_{k}": np.array(str(ident[k])) for k in ("name", "digest") if ident.get(k)}
+        extra = {**(arrays or {}),
+                 **{f"robot_{k}": np.array(str(ident[k])) for k in ("name", "digest") if ident.get(k)}}
         np.savez_compressed(
             path,
             fps=np.float64(self.fps),

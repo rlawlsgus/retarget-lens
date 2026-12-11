@@ -675,9 +675,15 @@ def probe(key: str, s: settings.Settings | None = None, online: bool = True, **k
     return fn(s, online, **kw)
 
 
+def keys(s: settings.Settings | None = None) -> tuple:
+    """The components the setup assistant lists: Isaac Sim only with 환경 설정 > 개발용 on (settings.dev_isaac)."""
+    s = s or settings.load(reload=True)
+    return tuple(k for k in KEYS if k != "isaac" or s.dev_isaac)
+
+
 def probe_all(s: settings.Settings | None = None, online: bool = True) -> list[Status]:
     s = s or settings.load(reload=True)
-    return [probe(k, s, online) for k in KEYS]
+    return [probe(k, s, online) for k in keys(s)]
 
 
 # ------------------------------------------------------------------------------ download / unpack

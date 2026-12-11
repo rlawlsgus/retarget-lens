@@ -24,7 +24,8 @@ from .scene import BALANCE, METRIC_DESC, METRIC_ROWS, MotionScene, SceneOptions,
 API_VERSION = 1
 APP = "RetLens"  # QSettings organisation / application (the editor's settings, Isaac EULA consent)
 # metric keys (Item.metrics) -> the table label (METRIC_ROWS) and what it measures (METRIC_HELP)
-METRIC_INFO = {key: {"label": label, "description": METRIC_DESC.get(label, "")} for label, key, _ in METRIC_ROWS}
+METRIC_INFO = {key: {"label": label, "description": METRIC_DESC.get(label, "")} for label, key, _ in METRIC_ROWS
+               if key is not None}
 
 
 def jsonable(v):
@@ -49,7 +50,7 @@ def headless_scene(log=None, mesh_cell: float = 0.004, **opts) -> MotionScene:
     """A MotionScene without a window (the command line): its viser server only listens on
     127.0.0.1 and nothing connects; motions, metrics, comparisons and Isaac jobs work as in
     the window. Paths and tools come from 환경 설정; opts are more SceneOptions (smooth,
-    foot_flat, swing_clearance_cm, self_collision)."""
+    foot_flat, swing_clearance_cm, self_collision, optimize)."""
     import socket
 
     import viser
@@ -144,6 +145,10 @@ def item_info(scene: MotionScene, item: Item, metrics: bool = True) -> dict:
         out["foot_reference"] = item.info["foot_reference"]
     if item.info.get("fingers"):  # a robot hand with jointed fingers following the person's (retlens.fingers)
         out["fingers"] = item.info["fingers"]
+    if item.info.get("optimize"):  # 품질 최적화 (retlens.quality_opt)
+        out["optimize"] = {k: v for k, v in item.info["optimize"].items()
+                           if k in ("skipped", "frames", "iterations", "seconds", "max_joint_change_deg",
+                                    "max_root_move_cm", "loss_before", "loss_after")}
     if item.info.get("self_collision"):  # 자기 관통 보정 (retarget.separate_self_collisions)
         sc = item.info["self_collision"]
         out["self_collision"] = {k: sc.get(k) for k in ("frames_changed", "frames_deeper_than_target",

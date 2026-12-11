@@ -67,6 +67,16 @@ diagnosis:
                              #   self-collision is off in the replay)
   harness_bw: 0.5            # harness force above this share of body weight = harness_spike
 
+# The simulated IMU in RetLens's MuJoCo results (*_sim.npz: imu_*_noisy next to the clean values):
+# white Gaussian noise, standard deviations. Starting values: the G1 model's sensor noise for the
+# orientation and gyro, a vibrating MEMS accelerometer. Set them from the real IMU (a standing recording
+# or its datasheet) to compare with real data. seed: the same file always gets the same noise.
+imu_noise:
+  orientation_rad: 0.001
+  gyro_rad_s: 0.005
+  acc_m_s2: 0.05
+  seed: 0
+
 report:
   assist_flag_ratio: 0.2     # frames where the harness carries > 20 % of body weight are flagged
   # clip verdict "consistent": no fall, flagged frames and torque-saturated frames below these

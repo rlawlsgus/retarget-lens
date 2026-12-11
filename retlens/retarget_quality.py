@@ -259,6 +259,8 @@ def measure(human: SkeletonMotion, m: RobotMotion, robot: str, model) -> dict:
                                + np.linalg.norm(H[:, hcol[hb0]] - H[:, hcol[knee_h]], axis=-1)))
     c_r = contacts(pos[:, ankle_r], leg_r, m.fps)
     c_h = contacts(H[:, ankle_h], leg_h, m.fps)
+    speed = np.linalg.norm(np.diff(H[:, ankle_h, :2], axis=0), axis=-1) * m.fps * (leg_r / max(leg_h, 1e-6))
+    foot_speed = np.concatenate([speed[:1], speed])
     lost = c_h & ~c_r  # the human stands on it, the robot's is up (or sliding)
     extra = c_r & ~c_h  # the robot's foot stays down while the human's moves
 
@@ -300,7 +302,32 @@ def measure(human: SkeletonMotion, m: RobotMotion, robot: str, model) -> dict:
         "_leg_length_m": {"robot": round(leg_r, 3), "human": round(leg_h, 3)},
         # per frame, for the timeline (retlens.problems); not part of the details the inspector shows
         "_frames": {"joint_limit": at_limit.any(1), "self_collision": np.array([bool(p) for p in hits])},
+        # per frame, for retlens.data_quality: the largest limb angle to the person's, the person's standing feet
+        # and how fast their ankles move (m/s at the robot's size)
+        "_per_frame": {"pose_err_deg": np.nanmax(err, 1), "human_contact": c_h, "human_foot_speed": foot_speed},
     }
+
+
+def human_ankle_rise(human: SkeletonMotion, T: int, fps: float) -> np.ndarray | None:
+    """(T, 2) how high (m) the person's left and right ankles are above where they stand (the lower ankle within
+    a moving window, as the contact check's floor), at the robot's T frames of fps: ~0 for a foot the person stands
+    on or slides along the floor, a few cm for a walking swing (the ankle rises less than the toe clears), more
+    for a foot lifted. None when the skeleton has no ankles (markers, an unknown rig)."""
+    from .retarget import _resolve_bvh_bodies
+
+    if human is None or human.kind != "skeleton" or human.num_frames < 2 or T < 1:
+        return None
+    try:
+        roles = _resolve_bvh_bodies(human.joint_names, human.parents)
+    except Exception:
+        return None
+    joints = [roles.get("LeftFoot"), roles.get("RightFoot")]
+    if any(j is None for j in joints):
+        return None
+    z = _human_at(human, joints, T, fps)[..., 2]
+    if not np.isfinite(z).any():
+        return None
+    return np.nan_to_num(np.maximum(z - _floor(z, fps)[:, None], 0.0), nan=1.0)
 
 
 def score(metrics: dict) -> tuple[float, list[tuple[str, float]]]:

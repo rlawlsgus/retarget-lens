@@ -25,7 +25,7 @@ import time
 from dataclasses import asdict, fields
 from typing import Callable
 
-from .. import __version__, motion_labels, paths
+from .. import __version__, motion_labels, paths, settings
 from ..compare import Item
 from ..motion_labels import MotionLabels, Segment
 from .scene import BALANCE, PALETTE, MotionScene, ViewSettings
@@ -560,7 +560,8 @@ def _entry(v, notes: list) -> dict:
         e["previous_retarget"] = {"foot_flat": _bool(prev.get("foot_flat"), False),
                                   "swing_clearance_cm": _float(prev.get("swing_clearance_cm"), 0.0, 0.0, SWING_MAX_CM),
                                   "self_collision": _bool(prev.get("self_collision"), False),
-                                  "score": _float(prev.get("score"), None)}
+                                  "optimize": _bool(prev.get("optimize"), False),
+                                  "score": _float(prev.get("score"), None), "good": _float(prev.get("good"), None)}
     return e
 
 
@@ -580,7 +581,7 @@ def _times_read(v) -> list:
 
 
 def _retarget_read(v) -> dict | None:
-    """A motion's corrections ({smooth_hz, foot_flat, swing_clearance_cm, self_collision}, those given: scene.add
+    """A motion's corrections ({smooth_hz, foot_flat, swing_clearance_cm, self_collision, optimize}, those given: scene.add
     takes the 리타게팅 menu's for the rest); None: a robot motion (opened as it is)."""
     if not isinstance(v, dict):
         return None
@@ -588,7 +589,7 @@ def _retarget_read(v) -> dict | None:
     smooth = _float(v.get("smooth_hz"), None, 0.0)
     if smooth is not None:
         out["smooth_hz"] = smooth
-    for k in ("foot_flat", "self_collision"):
+    for k in ("foot_flat", "self_collision", "optimize"):
         if k in v:
             out[k] = _bool(v[k], False)
     if "swing_clearance_cm" in v:
@@ -645,6 +646,9 @@ def _physics_read(v, notes: list) -> dict:
     if not (isinstance(balance, str) and balance in BALANCE):
         notes.append(f"균형 제어 '{balance}'을(를) 몰라 {BALANCE['harness']}(으)로 엽니다")
         balance = "harness"
+    if balance == "isaac" and not settings.load().dev_isaac:  # a developer option (환경 설정 > 개발용)
+        notes.append(f"{BALANCE['isaac']}은(는) 개발용 기능이라 {BALANCE['harness']}(으)로 엽니다")
+        balance = "harness"
     assist = _float(raw.get("assist"), 1.0)
     return {"on": _bool(raw.get("on"), False), "balance": balance, "assist": assist if assist in ASSIST else 1.0}
 
@@ -653,7 +657,8 @@ def _retarget_next_read(v) -> dict:
     raw = v if isinstance(v, dict) else {}
     return {"foot_flat": _bool(raw.get("foot_flat"), False),
             "swing_clearance_cm": _float(raw.get("swing_clearance_cm"), 0.0, 0.0, SWING_MAX_CM),
-            "self_collision": _bool(raw.get("self_collision"), False)}
+            "self_collision": _bool(raw.get("self_collision"), False),
+            "optimize": _bool(raw.get("optimize"), False)}
 
 
 def _analysis_read(v, n: int) -> dict | None:
@@ -672,13 +677,14 @@ DATASET_QC = ("", "FAIL", "WARN", "PASS", "falls", "error")  # the 데이터셋 
 
 
 def dataset_state(folders: list[str], physics: bool, auto_labels: bool, find: str = "", qc: str = "",
-                  sort: str | None = None, descending: bool = False, base_dir: str | None = None) -> dict:
+                  sort: str | None = None, descending: bool = False, base_dir: str | None = None,
+                  auto_correct: bool = False) -> dict:
     """The 데이터셋 tab as a session keeps it: its folders (located like motion files), its options and the
     table's filter and sort. Not its rows: opening fills them from the batch cache (retlens.batch), so they are
     the files as they are now, and computes nothing."""
     return {"folders": [portable(f, base_dir) for f in folders], "physics": bool(physics),
-            "auto_labels": bool(auto_labels), "find": str(find), "qc": qc if qc in DATASET_QC else "",
-            "sort": sort, "descending": bool(descending)}
+            "auto_labels": bool(auto_labels), "auto_correct": bool(auto_correct), "find": str(find),
+            "qc": qc if qc in DATASET_QC else "", "sort": sort, "descending": bool(descending)}
 
 
 def _dataset_read(v) -> dict | None:
@@ -689,7 +695,8 @@ def _dataset_read(v) -> dict | None:
     qc = v.get("qc")
     sort = v.get("sort")
     return {"folders": folders, "physics": _bool(v.get("physics"), False),
-            "auto_labels": _bool(v.get("auto_labels"), False), "find": _str(v.get("find")),
+            "auto_labels": _bool(v.get("auto_labels"), False), "auto_correct": _bool(v.get("auto_correct"), False),
+            "find": _str(v.get("find")),
             "qc": qc if qc in DATASET_QC else "", "sort": sort if isinstance(sort, str) and sort else None,
             "descending": _bool(v.get("descending"), False)}
 

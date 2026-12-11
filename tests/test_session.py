@@ -98,7 +98,8 @@ def test_round_trip_keeps_the_working_state(scene, tmp_path, monkeypatch):
     assert data["compare"] == {"on": True, "a": 1, "b": 0, "heading": False, "tol_cm": 4.5}
     assert data["view"] == view and data["time_s"] == 2.4
     assert data["physics"] == {"on": True, "balance": "pd", "assist": 1.0}
-    assert data["retarget_next"] == {"foot_flat": True, "swing_clearance_cm": 2.0, "self_collision": False}
+    assert data["retarget_next"] == {"foot_flat": True, "swing_clearance_cm": 2.0, "self_collision": False,
+                                     "optimize": False}
 
     # the window's state elsewhere, then the session opened over it (닫고 열기)
     scene.set_physics(False, "test")
@@ -510,7 +511,8 @@ def test_values_are_converted_and_clamped():
     assert session.parse({**raw, "view": {"spacing": 0.01}})["view"]["spacing"] == 0.3
     assert d["compare"] == {"on": True, "heading": True, "tol_cm": 0.5}  # A and B the same motion: no pair
     assert d["physics"] == {"on": True, "balance": "harness", "assist": 1.0}
-    assert d["retarget_next"] == {"foot_flat": True, "swing_clearance_cm": 0.0, "self_collision": False}
+    assert d["retarget_next"] == {"foot_flat": True, "swing_clearance_cm": 0.0, "self_collision": False,
+                                  "optimize": False}
     assert (d["time_s"], d["selected"], d["camera"]) == (0.0, None, None)
     assert d["label_colors"] == {"걷기": "#0a0b0c"} and "dirty" not in d
     assert any("'warp'" in n and BALANCE["harness"] in n for n in d["notes"])

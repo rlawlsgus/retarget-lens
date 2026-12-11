@@ -24,6 +24,18 @@ A robot motion RetLens saved (다른 이름으로 저장, 데이터셋 내보내
 human motion it came from (source, and where in it: source_start_s / source_end_s) is measured as that part of its
 source: the source retargeted as the JSON says (cached), cut to those times and shown as the saved robot motion, so
 its row has the 리타게팅 점수, 주된 감점, 자동 라벨 and props of what it holds (export_origin).
+
+데이터 품질 (retlens.data_quality): every row of a retargeted human motion has 무결함 프레임 (good_frames_pct, the share of
+frames passing the humanoid motion-data papers' criteria) and the share failing each criterion (bad_*_pct); totals()
+sums them over all the rows' frames, the dataset's own number.
+
+자동 보정 (auto_correct): instead of the options' corrections, each human motion gets its own 추천 보정
+(retlens.correction_effect.measure_motion, as the 비교 tab's 보정 효과 picks it: the combinations of the corrections
+on the cached retarget, 스윙 발 at the height that suits the motion, the one with the most 무결함 프레임, the simplest
+within the noise). The row says which (correction, correction_why; correction_values: foot_flat,
+swing_clearance_cm, self_collision, optimize), its 무결함 프레임 without corrections (good_frames_before_pct) and is
+measured with it; an export writes the motion with it. Off, the key is as before it existed (rows made without it
+stay).
 """
 
 from __future__ import annotations
@@ -38,24 +50,30 @@ from dataclasses import asdict, dataclass
 from typing import Callable
 
 from . import paths
+from .data_quality import GOOD, KEYS as QUALITY
 
-BATCH_VERSION = 5  # bump when a row's meaning changes (old cached rows are then computed again)
+BATCH_VERSION = 6  # bump when a row's meaning changes (old cached rows are then computed again)
 # 2: rows keep where the problems are (problem_spans, qc_bad_spans, phys_fall_times_s) for retlens.dataset
 # 3: a C3D's solved motion is the one next to it (compare.find_take); label files and physics config in the key
 # 4: a C3D's solved motion in the key and its objects in the row; take_warning, solved_motion, solved_elsewhere,
 #    file_warnings, phys_torque_limits_missing; folder label tables read again for a cached row (not in the key)
 # 5: a saved robot motion with its source named in its JSON is measured as that part of its source (export_origin)
+# 6: 데이터 품질 (good_frames_pct, bad_*_pct; retlens.data_quality) and problem spans by its criteria
 
 EXPORT_FOLDER = "retlens_export"  # the window's default folder for 로봇 모션 내보내기, below the motion's own folder
 
 # (key, column title, format) of the table and the CSV, in order
 COLUMNS = [
     ("name", "모션", "{}"), ("folder", "폴더", "{}"), ("duration_s", "길이 (s)", "{:.1f}"),
-    ("retarget_score", "리타게팅 점수", "{:.0f}"), ("qc", "QC", "{}"), ("main_loss", "주된 감점", "{}"),
-    ("problems_s", "문제 구간 (s)", "{:.1f}"), ("worst_problem", "가장 긴 문제", "{}"),
+    ("good_frames_pct", "무결함 프레임 (%)", "{:.0f}"), ("correction", "자동 보정", "{}"),
+    ("good_frames_before_pct", "보정 전 무결함 프레임 (%)", "{:.0f}"), ("worst_problem", "가장 큰 문제", "{}"),
+    ("bad_pose_pct", "자세 어긋남 (%)", "{:.1f}"), ("bad_joint_pct", "관절 한계 (%)", "{:.1f}"),
+    ("bad_floating_pct", "발 뜸 (%)", "{:.1f}"), ("bad_penetration_pct", "바닥 뚫림 (%)", "{:.1f}"),
+    ("bad_skating_pct", "발 미끄러짐 (%)", "{:.1f}"), ("bad_collision_pct", "몸 겹침 (%)", "{:.1f}"),
+    ("qc", "QC", "{}"), ("problems_s", "문제 구간 (s)", "{:.1f}"),
+    ("retarget_score", "리타게팅 점수", "{:.0f}"), ("main_loss", "주된 감점", "{}"),
     ("pose_err_deg", "자세 오차 (°)", "{:.1f}"), ("contact_mismatch_pct", "발 접촉 불일치 (%)", "{:.1f}"),
-    ("planted_slip_pct", "발 미끄러짐 (%)", "{:.1f}"), ("swing_low_pct", "스윙 발 근접 (%)", "{:.1f}"),
-    ("self_collision_pct", "자기 충돌 (%)", "{:.1f}"), ("joint_limit_pct", "관절 한계 (%)", "{:.1f}"),
+    ("swing_low_pct", "스윙 발 근접 (%)", "{:.1f}"),
     ("objects", "물체", "{}"), ("hand_obj_reach_pct", "물체 닿음 (%)", "{:.0f}"),
     ("labels", "라벨", "{}"), ("label_segments", "라벨 구간", "{}"),
     ("phys_falls", "물리 넘어짐", "{}"), ("phys_first_cause", "첫 넘어짐 원인", "{}"),
@@ -75,8 +93,10 @@ class BatchOptions:
     foot_flat: bool = False
     swing_clearance_cm: float = 0.0
     self_collision: bool = False
+    optimize: bool = False  # 품질 최적화 (retlens.quality_opt)
     physics: bool = False  # the MuJoCo harness check of every retarget (1-3 s per clip)
     rules: str | None = None  # 자동 라벨 rule file for motions without a label file next to them
+    auto_correct: bool = False  # each human motion with its own 추천 보정, not the corrections above (~2 s a clip)
 
 
 def motion_files(inputs: list[str]) -> list[str]:
@@ -129,6 +149,7 @@ class Batch:
                  log: Callable | None = None):
         """fk / limits: an analysis.FootKinematics and the robot's joint limits to reuse (made on first use)."""
         self.opts = opts or BatchOptions()
+        self._picks: dict[str, dict] = {}  # 자동 보정: the pick of each file measured (path -> {"setting", ...})
         self.cache_dir = cache_dir or paths.cache_dir("batch")
         self._fk, self._limits = fk, limits
         self.log = log or (lambda *_: None)
@@ -142,6 +163,9 @@ class Batch:
         o = asdict(self.opts)
         rules = o.pop("rules")
         o.pop("smpl_model_dir")
+        auto = o.pop("auto_correct")  # off: the key as before 자동 보정 was there
+        if not o["optimize"]:  # off: the key as before 품질 최적화 was there
+            o.pop("optimize")
         # the rule file, and for a labeler its code and data files: editing them labels again
         if rules and os.path.isfile(rules):
             from . import autolabel
@@ -156,7 +180,7 @@ class Batch:
 
         prof = load_robot(self.opts.robot)
         o["robot"] = prof.digest
-        if o["physics"]:  # MuJoCo results that change meaning, an edited physics config (gains, fall rules) or
+        def physics_ids():  # MuJoCo results that change meaning, an edited physics config (gains, fall rules) or
             # another G1 model make the physics rows again (only those)
             from . import policy_replay as pr
 
@@ -166,7 +190,20 @@ class Batch:
 
                 model = pr.gmt_paths()["model"]
                 ids.append(_file_id(model) if os.path.isfile(model) else None)
-            o["physics"] = ids
+            return ids
+
+        if o["physics"]:
+            o["physics"] = physics_ids()
+        if auto:  # the pick, not the corrections, makes the motion: the pick's rules and measure in the key
+            from .correction_effect import PICK_VERSION
+            from .data_quality import VERSION as QUALITY
+            from .retarget import CORRECTIONS_VERSION
+
+            from .quality_opt import VERSION as OPT
+
+            for k in ("foot_flat", "swing_clearance_cm", "self_collision", "optimize"):
+                o.pop(k, None)
+            o["auto_correct"] = [PICK_VERSION, QUALITY, CORRECTIONS_VERSION, OPT]
         if prof.has_fingers():  # rows of robots whose fingers follow the person's (retlens.fingers)
             from .fingers import VERSION as FINGERS
 
@@ -296,17 +333,54 @@ class Batch:
         return {**row, "cached": False}
 
     def load_item(self, path: str):
-        """The motion as the options make it (a human one retargeted with their corrections; cached); a saved robot
-        motion whose JSON names its source: that part of the source (load_export)."""
-        from .compare import load_item
-
+        """The motion as the options make it (a human one retargeted with their corrections, or with its own 추천 보정
+        under 자동 보정; cached); a saved robot motion whose JSON names its source: that part of the source
+        (load_export)."""
         origin = export_origin(path)
         if origin is not None:
             return self.load_export(path, origin)
         o = self.opts
+        if not o.auto_correct:
+            return self._load(path, o.foot_flat, o.swing_clearance_cm, o.self_collision, o.optimize)
+        base = self._load(path, False, 0.0, False)
+        if not base.retarget:  # a robot motion: nothing to correct
+            return base
+        key = os.path.normcase(os.path.abspath(path))
+        if key not in self._picks:  # measured before (its cached row says which), else now
+            row = self.cached(path) or {}
+            values = row.get("correction_values")
+            self._picks[key] = ({"setting": row.get("correction_setting"), "corrections": values}
+                                if isinstance(values, list) and len(values) == 4 else self.recommend(path, base))
+        corr = self._picks[key].get("corrections")
+        if not corr or not any(corr):
+            return base
+        return self._load(path, bool(corr[0]), float(corr[1] or 0.0), bool(corr[2]), bool(corr[3]))
+
+    def _load(self, path: str, foot_flat: bool, swing_clearance_cm: float, self_collision: bool,
+              optimize: bool = False):
+        from .compare import load_item
+
+        o = self.opts
         return load_item(path, robot=o.robot, smooth=o.smooth, fps=o.fps, csv_fps=o.csv_fps, smpl_model_dir=o.smpl_model_dir,
-                         swing_clearance=o.swing_clearance_cm / 100.0, foot_flat=o.foot_flat,
-                         self_collision=o.self_collision, log=None)
+                         swing_clearance=swing_clearance_cm / 100.0, foot_flat=foot_flat, self_collision=self_collision,
+                         log=None, optimize=optimize)
+
+    def recommend(self, path: str, base=None) -> dict:
+        """자동 보정: this human motion's 추천 보정 (correction_effect.measure_motion: the default combinations, the
+        most 무결함 프레임). {"setting", "corrections", "text", "excluded", "rows"}; setting None when no setting could be
+        measured."""
+        from . import correction_effect as ce
+        from .compare import compute_metrics
+
+        fk, limits = self._tools()
+
+        def load(ff, sw, sc, opt):
+            it = base if base is not None and not (ff or sw or sc or opt) else self._load(path, ff, sw, sc, opt)
+            compute_metrics(it, fk, limits)
+            return it
+
+        rows, p = ce.measure_motion(os.path.basename(path), list(ce.DEFAULT), load)
+        return {**p, "rows": [r for r in rows if r["setting"] != ce.PICK]}
 
     def load_export(self, path: str, origin: dict):
         """A saved robot motion as part of its source: the source retargeted as the JSON says (its corrections, the
@@ -320,7 +394,7 @@ class Batch:
                         csv_fps=o.csv_fps, smpl_model_dir=o.smpl_model_dir,
                         swing_clearance=float(r.get("swing_clearance_cm", 0.0) or 0.0) / 100.0,
                         foot_flat=bool(r.get("foot_flat", False)), self_collision=bool(r.get("self_collision", False)),
-                        log=None)
+                        log=None, optimize=bool(r.get("optimize", False)))
         from .dataset import slice_motion
         from .robot_profile import load as load_robot, same_robot
 
@@ -402,7 +476,7 @@ class Batch:
                "qc": m.get("qc"), "qc_notes": m.get("qc_notes") or "",
                "main_loss": SCORE_LABELS.get(worst, worst) if worst else None, "score_lost": lost,
                "problems_s": round(sum(probs.values()), 2), "problem_seconds": probs,
-               "worst_problem": KINDS[longest][0] if longest in KINDS else None,
+               "worst_problem": _worst_problem(m) or (KINDS[longest][0] if longest in KINDS else None),
                "objects": len(objs), "object_names": [ob.name for ob in objs], "retarget": item.retarget or None,
                # a C3D: the solve its robot is retargeted from, not beside it (found in a motion folder), likely
                # another take (its markers far from the solve's pelvis)
@@ -413,35 +487,47 @@ class Batch:
                "phys_torque_limits_missing": int(tlm) if tlm else None}
         if prop_errors:  # a prop file that could not be read: the row is made again next time (process)
             row["props_error"] = "; ".join(prop_errors)
-        for k in ("pose_err_deg", "contact_mismatch_pct", "joint_limit_pct", "self_collision_pct", "planted_slip_pct",
-                  "penetration_pct", "swing_low_pct", "static_unbalanced_pct", "hand_obj_reach_pct", "hand_obj_err_cm",
-                  "hand_obj_contact_s"):
+        for k in (GOOD, *QUALITY.values(), "pose_err_deg", "contact_mismatch_pct", "joint_limit_pct",
+                  "self_collision_pct", "planted_slip_pct", "penetration_pct", "swing_low_pct", "static_unbalanced_pct",
+                  "hand_obj_reach_pct", "hand_obj_err_cm", "hand_obj_contact_s"):
             v = m.get(k)
             row[k] = None if v is None or v != v else round(float(v), 3)  # NaN -> None (JSON)
         lab, source = self.labels(path, item)
         row.update(_label_fields(lab, source, item.robot.duration))
+        pick = self._picks.get(os.path.normcase(os.path.abspath(path))) if self.opts.auto_correct else None
+        if pick is not None:
+            row.update(_correction_fields(pick))
         if self.opts.physics:
             row.update(self._physics(item.robot))
         self._last = (os.path.abspath(path), item, lab)
         return row
 
-    def _physics(self, robot) -> dict:
-        """The MuJoCo harness check (retlens.policy_replay "harness") of the retarget."""
+    def _physics_problem(self) -> str | None:
+        """Why the MuJoCo harness check cannot run here, as the window says it (the G1's model: install GMT)."""
+        if self._sim is not None:
+            return None
+        from .policy_runner import problem
+
+        return problem("harness", robot=self.opts.robot) or None
+
+    def _physics_raw(self, robot) -> dict:
+        """One MuJoCo harness run (retlens.policy_replay "harness") of a robot motion: its metrics."""
         from . import policy_replay as pr
         from .robot_profile import load as load_robot
 
         g1 = load_robot(self.opts.robot).builtin
-        if self._sim is None:  # what is missing, said as the window says it (the G1's MuJoCo model: install GMT)
-            from .policy_runner import problem
+        if self._sim is None:  # the G1 on GMT's model; another robot on its own (policy_replay.RobotSim)
+            self._sim = pr.G1Sim(pr.gmt_paths()["model"], "harness") if g1 else pr.RobotSim(self.opts.robot, "harness")
+        ref = pr.Reference.from_motion(robot, joints=None if g1 else self._sim.joint_names)
+        return pr.run(self._sim, ref, hold_s=1.0).metrics
 
-            why = problem("harness", robot=self.opts.robot)
-            if why:
-                return {"phys_error": why}
+    def _physics(self, robot) -> dict:
+        """The MuJoCo harness check (retlens.policy_replay "harness") of the retarget."""
+        why = self._physics_problem()
+        if why:
+            return {"phys_error": why}
         try:
-            if self._sim is None:  # the G1 on GMT's model; another robot on its own (policy_replay.RobotSim)
-                self._sim = pr.G1Sim(pr.gmt_paths()["model"], "harness") if g1 else pr.RobotSim(self.opts.robot, "harness")
-            ref = pr.Reference.from_motion(robot, joints=None if g1 else self._sim.joint_names)
-            m = pr.run(self._sim, ref, hold_s=1.0).metrics
+            m = self._physics_raw(robot)
         except Exception as e:
             return {"phys_error": f"{type(e).__name__}: {e}"}
         from .compare import _issue_ko
@@ -478,17 +564,73 @@ class Batch:
         return rows
 
 
+def good_share(rows: list[dict], key: str = "good_frames_pct") -> tuple[float | None, float, float]:
+    """(무결함 프레임 % over all the rows' seconds together, good seconds, seconds measured) of the rows that have it
+    (key good_frames_before_pct: without their 자동 보정)."""
+    have = [r for r in rows if not r.get("error") and r.get(key) is not None and r.get("duration_s")]
+    total = sum(r["duration_s"] for r in have)
+    good = sum(r["duration_s"] * r[key] / 100.0 for r in have)
+    return (100.0 * good / total if total else None), round(good, 2), round(total, 2)
+
+
 def totals(rows: list[dict]) -> dict:
-    """Counts and seconds of the rows: all, readable, with errors, QC FAIL / WARN, physics falls (and the
-    rows per first fall cause, {Korean cause: rows}, the most common first), physics checks that failed, labelled."""
+    """Counts and seconds of the rows: all, readable, with errors, 무결함 프레임 over all their seconds (and without
+    자동 보정 where they have it), QC FAIL / WARN, physics falls (and the rows per first fall cause, {Korean cause:
+    rows}, the most common first), physics checks that failed, labelled."""
     ok = [r for r in rows if not r.get("error")]
     first = Counter(r["phys_first_cause"] for r in ok if r.get("phys_first_cause"))
+    good, good_s, measured_s = good_share(ok)
+    corrected = [r for r in ok if r.get("good_frames_before_pct") is not None]
+    before = good_share(corrected, "good_frames_before_pct")[0]
+    after = good_share(corrected)[0]
     return {"motions": len(rows), "read": len(ok), "errors": len(rows) - len(ok),
             "total_s": round(sum(r.get("duration_s") or 0.0 for r in ok), 2),
+            "good_frames_pct": None if good is None else round(good, 1), "good_s": good_s, "quality_s": measured_s,
+            "corrected": len(corrected),
+            "good_frames_before_pct": None if before is None else round(before, 1),
+            "good_frames_after_pct": None if after is None else round(after, 1),
             "qc_fail": sum(r.get("qc") == "FAIL" for r in ok), "qc_warn": sum(r.get("qc") == "WARN" for r in ok),
             "with_falls": sum(bool(r.get("phys_falls")) for r in ok), "first_fall_causes": dict(first.most_common()),
             "phys_errors": sum(bool(r.get("phys_error")) for r in ok),
             "labelled": sum(bool(r.get("labels")) for r in ok), "with_objects": sum(bool(r.get("objects")) for r in ok)}
+
+
+def _correction_fields(pick: dict) -> dict:
+    """A row's 자동 보정 columns: which correction its motion has, its 무결함 프레임 without corrections, why."""
+    from . import correction_effect as ce
+    from .data_quality import GOOD
+
+    s = pick.get("setting")
+    if s is None:
+        return {"correction": "재지 못함", "correction_setting": None, "correction_values": None}
+    by = {r["setting"]: r for r in pick.get("rows") or () if not r.get("error")}
+    none, mine = by.get("none") or {}, by.get(s) or {}
+    if s == "none":
+        why = f"무결함 프레임을 {ce.PICK_NOISE:g}%p 넘게 늘리는 보정이 없음"
+    else:
+        why = f"무결함 프레임 {ce.pct(none.get(GOOD))} → {ce.pct(mine.get(GOOD))}"
+        fewer, more = ce.problem_changes(none, mine)
+        if fewer:
+            why += "; 줄어든 문제: " + ", ".join(fewer)
+        if more:
+            why += "; 늘어난 문제: " + ", ".join(more)
+    excluded = pick.get("excluded") or {}
+    if excluded:
+        why += "; 손이 물체에서 멀어져 뺌: " + ", ".join(f"{(by.get(k) or {}).get('text') or ce.SETTING_KO[k]}({v})"
+                                                 for k, v in excluded.items())
+    before = none.get(GOOD)
+    values = pick.get("corrections") or mine.get("corrections") or list(ce.CORRECTIONS[s])
+    return {"correction": pick.get("text") or mine.get("text") or ce.SETTING_KO[s], "correction_setting": s,
+            "correction_values": [bool(values[0]), float(values[1] or 0.0), bool(values[2]), bool(values[3])],
+            "good_frames_before_pct": None if before is None else round(float(before), 2), "correction_why": why}
+
+
+def _worst_problem(m: dict) -> str | None:
+    """The 데이터 품질 problem in the most frames ("바닥 뚫림 16%"), None without them or when none is above 0."""
+    from .data_quality import CRITERIA, KEYS, fmt
+
+    worst = max(((m.get(KEYS[k]) or 0.0, ko) for k, ko, *_ in CRITERIA), default=(0.0, None))
+    return f"{worst[1]} {fmt(worst[0])}%" if worst[0] > 0 else None
 
 
 def _label_fields(lab, source: str | None, duration: float) -> dict:

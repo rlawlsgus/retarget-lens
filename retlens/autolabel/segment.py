@@ -32,7 +32,8 @@ import copy
 import math
 
 import numpy as np
-from scipy.ndimage import uniform_filter1d
+
+from .signals import uniform_filter1d  # scipy's, imported only when a motion is labelled
 
 FPS = 30.0
 POSTURE_RANK = {"선 자세": 0, "허리 굽힘": 1, "쪼그림": 2, "앉음": 2, "무릎 꿇기": 3, "네발 자세": 4, "누움": 5,

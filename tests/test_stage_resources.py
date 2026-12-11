@@ -27,8 +27,12 @@ def test_stage_resources(tmp_path):
     assert {r for r in rel if r.startswith("docs/") and r.endswith(".md")} == {"docs/manual.md",
                                                                          "docs/cmu_motion_labels.md"}
     assert any(r.startswith("assets/unitree_g1/meshes/") for r in rel)
+    # the bundled 모션 라벨러: its rule file, entry file and phase model (trained on CC BY 4.0 datasets only)
+    labeler = {f"configs/motion_labeler/{n}" for n in ("motion_labeler.yaml", "motion_labeler.py", "contact.yaml",
+                                                         "phase_emission.npz", "phase_params.json", "README.md")}
+    assert labeler <= rel
     # never shipped: body models (SMPLX_*.npz / .pkl), AMASS / LAFAN1 data
-    assert not any(r.endswith((".npz", ".pkl")) for r in rel)
+    assert not any(r.endswith((".npz", ".pkl")) for r in rel - labeler)
     assert not any(k in r.lower() for r in rel for k in ("amass", "lafan1_bvh", "unitree_lafan1", "stageii"))
     assert not any("__pycache__" in r for r in rel)
     assert not any(r.endswith(".pt") for r in rel)  # GMT's tracking policy is research-use only: never shipped

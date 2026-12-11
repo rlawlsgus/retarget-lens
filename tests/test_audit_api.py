@@ -243,6 +243,7 @@ def test_batch_takes_one_folder_as_one(tmp_path):
                             add_folders=lambda fs: got.setdefault("folders", list(fs)),
                             physics=SimpleNamespace(setChecked=lambda v: got.setdefault("physics", v)),
                             auto=SimpleNamespace(setChecked=lambda v: got.setdefault("auto", v)),
+                            correct=SimpleNamespace(setChecked=lambda v: got.setdefault("correct", v)),
                             run=lambda: got.setdefault("ran", True))
     dock = SimpleNamespace(show=lambda: None, raise_=lambda: None)
     api = _api(_Scene(), SimpleNamespace(dataset=panel, docks={"dataset": dock}))
@@ -252,7 +253,10 @@ def test_batch_takes_one_folder_as_one(tmp_path):
     assert _code(api.batch, {"folders": [str(tmp_path)], "physics": "x"}) == 400
     assert got == {}  # nothing started
     api.batch({"folders": str(tmp_path), "physics": "false", "auto_labels": 1})
-    assert got == {"folders": [str(tmp_path)], "physics": False, "auto": True, "ran": True}
+    assert got == {"folders": [str(tmp_path)], "physics": False, "auto": True, "correct": False, "ran": True}
+    got.clear()
+    api.batch({"folders": str(tmp_path), "auto_correct": True})  # 모션마다 추천 보정
+    assert got["correct"] is True
 
 
 # ---------------------------------------------------------------- saving
@@ -485,8 +489,10 @@ def test_retarget_is_refused_whole():
     assert sc.calls == []
     api.retarget({"foot_flat": "true", "swing_clearance_cm": "2.5", "self_collision": 0})
     api.retarget({"id": 0, "swing_clearance_cm": "0"})
-    assert sc.calls == [("set", {"foot_flat": True, "swing_clearance_cm": 2.5, "self_collision": False}),
-                        ("again", {"foot_flat": None, "swing_clearance_cm": 0.0, "self_collision": None})]
+    assert sc.calls == [("set", {"foot_flat": True, "swing_clearance_cm": 2.5, "self_collision": False,
+                                 "optimize": None}),
+                        ("again", {"foot_flat": None, "swing_clearance_cm": 0.0, "self_collision": None,
+                                   "optimize": None})]
 
 
 def test_a_repeated_query_parameter_is_a_list(tmp_path, monkeypatch):

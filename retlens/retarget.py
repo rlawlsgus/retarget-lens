@@ -1256,18 +1256,77 @@ def _rot_err(R_target: np.ndarray, R: np.ndarray) -> np.ndarray:
     return 0.5 * np.array([D[2, 1] - D[1, 2], D[0, 2] - D[2, 0], D[1, 0] - D[0, 1]])
 
 
+# m: a foot standing still is the floor only this close to the lowest foot within 1 s (analysis.floor_track near)
+SWING_FLOOR_NEAR = 0.03
+# bump when a correction's result changes for the same input (compare.cache_path keys corrected retargets by it)
+CORRECTIONS_VERSION = 2  # 2: the swing correction keeps feet the person keeps low, a foot held up is no floor, and
+# no knee or ankle moves more than 8 cm for it (품질 최적화 has its own: retlens.quality_opt.VERSION)
+
+
+def apply_corrections(motion: RobotMotion, robot: str = "unitree_g1", foot_flat: bool = False,
+                      swing_clearance: float = 0.0, self_collision: bool = False, human=None,
+                      residual=None, resid=None, optimize: bool = False) -> tuple[RobotMotion, dict, dict | None]:
+    """The 리타게팅 보정 on a retargeted (and smoothed) motion, in retarget_file's order: 디딤발 평평 (foot_flat),
+    스윙 발 보정 (swing_clearance m, 0 = off; with the person's skeleton `human`, a foot is lifted no higher than
+    the person lifted theirs: human_ankle_rise), 품질 최적화 (optimize: every frame moved a little towards the
+    데이터 품질 criteria, retlens.quality_opt; needs `human`), then 자기 관통 보정 last (it keeps standing legs still
+    and moving feet off the floor, which a later pass could undo). The corrections only read the motion, so a cached
+    retarget with none of them gives the same result as retargeting with them (compare.load_item does that, without
+    the IK).
+
+    Returns the motion, {"foot_flat", "swing_clearance", "optimize", "self_collision"}: each correction's summary
+    (None when off; 품질 최적화 without a person: {"skipped": why}) and the IK position residual after them:
+    residual(motion) -> dict, when given, is recorded in each summary as it was before that correction (resid: the
+    motion's own, as it comes in)."""
+    out = {"foot_flat": None, "swing_clearance": None, "optimize": None, "self_collision": None}
+
+    def step(key, fn):
+        nonlocal motion, resid
+        motion, info = fn(motion)
+        out[key] = info
+        if info and residual is not None:
+            info["ik_position_residual_before"] = resid
+            resid = residual(motion)
+
+    if foot_flat:
+        step("foot_flat", lambda mo: flatten_stance_feet(mo, robot))
+    if swing_clearance:
+        rise = None
+        if human is not None:
+            from .retarget_quality import human_ankle_rise
+
+            rise = human_ankle_rise(human, motion.num_frames, motion.fps)
+        step("swing_clearance", lambda mo: ensure_swing_clearance(mo, robot, clearance=swing_clearance, rise=rise))
+    if optimize:
+        if human is None or getattr(human, "kind", "skeleton") != "skeleton":
+            out["optimize"] = {"skipped": "사람 스켈레톤이 없어 하지 않음"}
+        else:
+            from .quality_opt import optimize as quality_optimize
+
+            step("optimize", lambda mo: quality_optimize(mo, human, robot))
+    if self_collision:
+        step("self_collision", lambda mo: separate_self_collisions(mo, robot))
+    return motion, out, resid
+
+
 def ensure_swing_clearance(m: RobotMotion, robot: str = "unitree_g1", clearance: float = 0.02, slow: float = 0.3,
                            fast: float = 1.0, rot_weight: float = 0.2,
-                           max_change_deg: float = 20.0) -> tuple[RobotMotion, dict]:
+                           max_change_deg: float = 20.0, rise: np.ndarray | None = None,
+                           max_move: float | None = 0.08) -> tuple[RobotMotion, dict]:
     """Lift moving feet that skim the floor; returns the motion and a summary.
 
     The floor under the robot is tracked through the clip (``analysis.floor_track``: the
     lower of the feet standing still, i.e. whose slowest sole contact point moves slower
-    than ``slow`` m/s horizontally, interpolated between those frames). A clip whose
+    than ``slow`` m/s horizontally, interpolated between those frames; a still foot more than
+    SWING_FLOOR_NEAR above the lowest foot around it is held up, not standing). A clip whose
     floor drifts (CMU 02_01 rises ~4 cm) keeps a local reference this way. A moving foot must
     keep every sole point above that floor by a margin that grows with its speed: 0 at
     ``slow``, ``clearance`` from ``fast`` m/s on. A foot sliding fast close to the floor
     catches it in physics; one slowing down into touch-down may come close.
+
+    rise: (T, 2) how high the person's ankles are above where they stand (retarget_quality.human_ankle_rise),
+    when the person is known: the margin is never more than that, so a foot the person plants or slides along
+    the floor on purpose (a dance step) is not lifted, while a walking swing (the ankle a few cm up) still is.
 
     Shortfalls are taken up by the moving foot's leg (feet standing still are never
     changed). Weighted damped least squares on its six joints lifts the sole points
@@ -1276,6 +1335,11 @@ def ensure_swing_clearance(m: RobotMotion, robot: str = "unitree_g1", clearance:
     that reaches below the floor on a nearly straight leg (late touch-down in the clip)
     would need the knee bent by tens of degrees, so it is lifted only partly and the
     rest is reported. The joint changes are smoothed over time.
+
+    max_move (m): no knee or ankle moves further than this for the lift; a frame whose lift would move them more is
+    lifted that much less. A toe pointing down is lifted by the ankle (the knee stays), a foot under a straight leg
+    would need the knee bent forward: at 20 deg a 1.4 cm lift moved CMU 05_20's leg 18 cm (8 cm: 5 cm; the HF FBX
+    of 02_01, whose toes dip 4 cm under the floor at toe-off, is lifted as before; 5 cm would leave half of it).
 
     Why: retargets of one walk differ here. On CMU 02_01 the SMPL-X retarget swings with
     less knee flexion (heel 0.8 cm above the floor before touch-down) and the FBX retarget
@@ -1302,9 +1366,15 @@ def ensure_swing_clearance(m: RobotMotion, robot: str = "unitree_g1", clearance:
     low = P[..., 2].min(-1)  # (T, feet)
     speed = slowest_sole_speed(P, m.fps)
     still = speed < slow
-    floor = floor_track(low, speed, m.fps, still=slow)
+    floor = floor_track(low, speed, m.fps, still=slow, near=SWING_FLOOR_NEAR)
     margin = clearance * np.clip((speed - slow) / (fast - slow), 0.0, 1.0)
+    capped = np.zeros(margin.shape, dtype=bool)
+    if rise is not None and rise.shape == margin.shape:  # never higher than the person lifted the foot
+        capped = margin > rise + 1e-4
+        margin = np.minimum(margin, rise)
     margin = np.stack([gaussian_filter1d(maximum_filter1d(margin[:, k], size=3), 1.0) for k in range(len(feet))], 1)
+    if rise is not None and rise.shape == margin.shape:  # the smoothing must not lift it there either
+        margin = np.minimum(margin, rise)
     margin[still] = 0.0
     need = floor[:, None] + margin  # required height of every sole point (T, feet)
     short = np.where(still, 0.0, np.maximum(need - low, 0.0))
@@ -1350,8 +1420,23 @@ def ensure_swing_clearance(m: RobotMotion, robot: str = "unitree_g1", clearance:
 
     leg_joints = [j for _, _, joints in feet for j in joints]
     leg_cols = [col[j] for j in leg_joints]
-    delta = gaussian_filter1d(dof[:, leg_cols] - m.dof_pos[:, leg_cols], 1.0, axis=0)
     n_leg = len(feet[0][2])
+    scaled = 0
+    if max_move is not None:  # the lift's own budget: knees and ankles move at most max_move
+        bodies = [[int(model.jnt_bodyid[jid[j]]) for j in joints] for _, _, joints in feet]
+        for t in np.flatnonzero((np.abs(dof[:, leg_cols] - m.dof_pos[:, leg_cols]) > 1e-9).any(1)):
+            set_pose(m.dof_pos[t], t)
+            mj.mj_kinematics(model, data)
+            before = data.xpos.copy()
+            set_pose(dof[t], t)
+            mj.mj_kinematics(model, data)
+            for k, (_body, _soles, joints) in enumerate(feet):
+                moved = float(np.linalg.norm(data.xpos[bodies[k]] - before[bodies[k]], axis=1).max())
+                if moved > max_move:
+                    cs = [col[j] for j in joints]
+                    dof[t, cs] = m.dof_pos[t, cs] + (dof[t, cs] - m.dof_pos[t, cs]) * (max_move / moved)
+                    scaled += 1
+    delta = gaussian_filter1d(dof[:, leg_cols] - m.dof_pos[:, leg_cols], 1.0, axis=0)
     for k in range(len(feet)):  # the smoothing must not reach a foot standing still
         delta[still[:, k], k * n_leg:(k + 1) * n_leg] = 0.0
     dof[:, leg_cols] = np.clip(m.dof_pos[:, leg_cols] + delta, [rng[j][0] for j in leg_joints],
@@ -1375,6 +1460,9 @@ def ensure_swing_clearance(m: RobotMotion, robot: str = "unitree_g1", clearance:
                                  "max": round(float(change.max()), 2)},
         "fast_foot_min_clearance_cm": {"before": fast_min(low), "after": fast_min(after)},
         "floor_drift_cm": round(100 * float(floor.max() - floor.min()), 2),
+        "lift_scaled_back_frames": scaled,  # (frame, foot) lifts cut back to keep knee and ankle within max_move
+        # moving-foot frames lifted less (or not at all) because the person's foot was that low there
+        "kept_low_like_person_frames": int((capped & ~still).any(1).sum()) if rise is not None else None,
     }
     out = RobotMotion(name=m.name, joint_names=list(m.joint_names), root_pos=m.root_pos.copy(),
                       root_quat=m.root_quat.copy(), dof_pos=dof, fps=m.fps, source=m.source,
@@ -1982,14 +2070,16 @@ def _retarget_fingers(motion: RobotMotion, path: str, fmt: str, up_axis: str, cl
 def retarget_file(path: str, robot: str = "unitree_g1", fmt: str = "auto", fps: float | None = 30.0,
                   up_axis: str = "y", ref: str | int = "auto", smpl_model_dir: str | None = None,
                   velocity_limit: bool = False, smooth_hz: float = 0.0, swing_clearance: float = 0.0,
-                  foot_flat: bool = False, self_collision: bool = False, log=print) -> tuple[RobotMotion, dict]:
+                  foot_flat: bool = False, self_collision: bool = False, log=print,
+                  optimize: bool = False) -> tuple[RobotMotion, dict]:
     """Retarget one human motion file. Returns the robot motion and a provenance dict.
 
     smooth_hz > 0 low-passes the result (:func:`smooth_motion`); 6 Hz is the tested
     setting. foot_flat then stands feet that stand still flat on the floor with the legs and
     pelvis height (:func:`flatten_stance_feet`), swing_clearance > 0 (meters) lifts swing feet that
-    skim the floor (:func:`ensure_swing_clearance`), and self_collision pushes apart robot parts
-    that go through each other, last (:func:`separate_self_collisions`). velocity_limit is GMR's own option: joint
+    skim the floor (:func:`ensure_swing_clearance`), optimize moves every frame a little towards the 데이터 품질
+    criteria (retlens.quality_opt), and self_collision pushes apart robot parts that go through each other, last
+    (:func:`separate_self_collisions`). velocity_limit is GMR's own option: joint
     speeds of 3 pi rad/s over each IK iteration's model timestep (2 ms), not over the frame, so
     the IK falls behind fast motions (CMU 143_11: up to 34 deg, mean 1.1 deg off). It did nothing
     until 2026-10-28: the vendored GMR passed its limits to mink in the wrong argument.
@@ -2047,32 +2137,28 @@ def retarget_file(path: str, robot: str = "unitree_g1", fmt: str = "auto", fps: 
             smoothing = {**motion.meta["smoothing"], "ik_position_residual_before": resid}
             resid = position_residuals(model, np.concatenate([motion.root_pos, motion.root_quat, motion.dof_pos], 1),
                                        track)
-    flat = None
-    if foot_flat:
-        motion, flat = flatten_stance_feet(motion, robot)
-        if flat:
-            flat["ik_position_residual_before"] = resid
-            resid = position_residuals(model, np.concatenate([motion.root_pos, motion.root_quat, motion.dof_pos], 1),
-                                       track)
-    clearance = None
-    if swing_clearance:
-        motion, clearance = ensure_swing_clearance(motion, robot, clearance=swing_clearance)
-        if clearance:
-            clearance["ik_position_residual_before"] = resid
-            resid = position_residuals(model, np.concatenate([motion.root_pos, motion.root_quat, motion.dof_pos], 1),
-                                       track)
-    if fingers and fingers.get("fingers"):  # how far they bend in the end (after the smoothing)
-        col = {n: i for i, n in enumerate(motion.joint_names)}
+    human = None
+    if swing_clearance or optimize:  # the person's ankles: the swing correction lifts no foot higher than they lifted
+        # theirs; 품질 최적화 follows the person's limbs and standing feet
+        try:
+            from .compare import load_skeleton
+
+            human = load_skeleton(path, "smplx" if fmt.startswith("smplx") else fmt, smpl_model_dir, props=False)
+        except Exception as e:
+            notes.append(f"사람 스켈레톤을 읽지 못해 스윙 발 보정이 사람 발 높이를 보지 않고 품질 최적화를 하지 않음 "
+                         f"({type(e).__name__}: {e})")
+
+    def residual(mo):
+        return position_residuals(model, np.concatenate([mo.root_pos, mo.root_quat, mo.dof_pos], 1), track)
+
+    motion, corr, resid = apply_corrections(motion, robot, foot_flat, swing_clearance, self_collision, human=human,
+                                            residual=residual, resid=resid, optimize=optimize)
+    flat, clearance, separation = corr["foot_flat"], corr["swing_clearance"], corr["self_collision"]
+    if fingers and fingers.get("fingers"):  # how far they bend in the end (after the smoothing; the corrections
+        col = {n: i for i, n in enumerate(motion.joint_names)}  # move no finger)
         for fs in fingers["fingers"].values():
             for f in fs.values():
                 f["max_deg"] = [round(float(np.degrees(np.abs(motion.dof_pos[:, col[n]]).max())), 1) for n in f["joints"]]
-    separation = None
-    if self_collision:  # last: it keeps standing legs still and moving feet off the floor, which a later pass could undo
-        motion, separation = separate_self_collisions(motion, robot)
-        if separation:
-            separation["ik_position_residual_before"] = resid
-            resid = position_residuals(model, np.concatenate([motion.root_pos, motion.root_quat, motion.dof_pos], 1),
-                                       track)
     info = {
         "source": os.path.abspath(path),
         "source_format": fmt,
@@ -2089,6 +2175,7 @@ def retarget_file(path: str, robot: str = "unitree_g1", fmt: str = "auto", fps: 
         "foot_flat": flat,
         "swing_clearance": clearance,
         "self_collision": separation,
+        "optimize": corr["optimize"],
         "fingers": fingers,
         "ik_seconds": round(elapsed, 1),
         "root_quat": "wxyz",

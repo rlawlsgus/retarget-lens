@@ -30,6 +30,7 @@ from ..compare import Item, compute_metrics, file_warnings, load_item, load_skel
 from ..diagnosis import CAUSE_KO, cause_counts_text, evidence_text
 from ..physics_runner import PHYSICS_CONFIG, PhysicsJob, PhysicsRunner
 from ..rotations import matrix_to_quat, quat_mul, quat_to_matrix
+from ..video import VideoRunner, VideoSpec, video_key
 from .robots import REGIONS, OverlayBatch, RobotBatch, align_on_pelvis, set_props
 
 ROOT = paths.REPO_ROOT
@@ -40,6 +41,8 @@ VIDEO_DIR = paths.video_dir()
 # 균형 제어 in physics mode: MuJoCo with the pelvis harness / with no controller / with GMT's tracking
 # policy (retlens/policy_runner.py), or Isaac PhysX with the pelvis harness (its scale: MotionScene.assist)
 BALANCE = {"harness": "보조 힘 (MuJoCo)", "pd": "없음 (MuJoCo)", "gmt": "추적 정책 (GMT)", "isaac": "보조 힘 (Isaac)"}
+# Isaac Sim (its physics mode, its recordings) is a developer option: 환경 설정 > 개발용 (settings.dev_isaac)
+DEV_ISAAC_OFF = "Isaac Sim은 개발용 기능입니다. 환경 설정 > 개발용에서 켜야 씁니다"
 BALANCE_TAG = {"harness": "MuJoCo 보조 힘", "pd": "MuJoCo 제어 없음", "gmt": "GMT"}  # in the robots' labels
 MODE_SHORT = {"harness": "보조 힘", "pd": "없음", "gmt": "GMT"}  # the metric table's 재생 방식 row
 # 리타게팅 보정 (MotionScene.set_retarget) as the front ends offer it
@@ -53,20 +56,29 @@ RETARGET_TIPS = {
              "넘어지는 것을 줄입니다",
     "self_collision": "서로 파고든 로봇 부위를 떼어 놓습니다. 손·팔이 엉덩이나 몸통에 들어가면 그 팔의 어깨·팔꿈치를, "
                       "다리끼리 닿으면 서 있지 않은 다리의 고관절을 조금 움직입니다(골반·허리·디딤 다리는 그대로)",
+    "optimize": "모든 프레임의 관절 각도와 골반을 조금씩 움직여 고칩니다. 팔다리는 사람과 같은 쪽을 가리키게, 관절은 "
+                "범위 안에, 사람이 딛고 선 발은 바닥에 붙어 미끄러지지 않게, 발은 바닥 위에 있게 합니다. 원래 "
+                "리타게팅에서 많이 벗어나지 않고 떨리지 않게 하면서, 어긋난 정도의 점수 합이 가장 작아지도록 150번 "
+                "고쳐 나갑니다(PHUMA 논문의 PhySINK 방식, 모션 하나에 몇 초). 몸 겹침은 고치지 않습니다",
 }
 FALL_RULE_KO = {"tilt": "기울어짐", "low": "골반 낮음", "drop": "원본보다 낮음"}  # policy_replay's fall rules
 PALETTE = [(230, 90, 50), (50, 125, 215), (60, 165, 90), (150, 90, 190), (215, 165, 40), (110, 110, 110),
            (0, 160, 170), (200, 70, 140)]
 GRAPH_FIXED = ("골반 높이 (m)", "골반 수평속도 (m/s)")
-METRIC_ROWS = [  # (label, metrics key, format)
+QUALITY_SECTION, EXTRA_SECTION = "데이터 품질 (논문 기준)", "부가 지표"
+METRIC_ROWS = [  # (label, metrics key, format); key None: a section's title row
     ("길이 (s)", "duration", "{:.1f}"),
+    (QUALITY_SECTION, None, ""),
+    ("무결함 프레임 (%)", "good_frames_pct", "{:.1f}"), ("자세 어긋남 (%)", "bad_pose_pct", "{:.1f}"),
+    ("관절 한계 (%)", "bad_joint_pct", "{:.1f}"), ("발 뜸 (%)", "bad_floating_pct", "{:.1f}"),
+    ("바닥 뚫림 (%)", "bad_penetration_pct", "{:.1f}"), ("발 미끄러짐 (%)", "bad_skating_pct", "{:.1f}"),
+    ("몸 겹침 (%)", "bad_collision_pct", "{:.1f}"),
+    (EXTRA_SECTION, None, ""),
     ("리타게팅 점수", "retarget_grade", "{}"), ("자세 재현 오차 (°)", "pose_err_deg", "{:.1f}"),
-    ("발 접촉 불일치 (%)", "contact_mismatch_pct", "{:.1f}"), ("관절 한계 걸림 (%)", "joint_limit_pct", "{:.1f}"),
-    ("자기 충돌 (%)", "self_collision_pct", "{:.1f}"),
+    ("발 접촉 불일치 (%)", "contact_mismatch_pct", "{:.1f}"),
     ("물체 닿음 재현 (%)", "hand_obj_reach_pct", "{:.0f}"), ("손–물체 거리 (cm)", "hand_obj_err_cm", "{:.1f}"),
     ("관절 가속도 (rad/s²)", "acc_mean", "{:.1f}"),
     ("관절 저크 (rad/s³)", "jerk_mean", "{:.0f}"), ("최대 관절속도 (rad/s)", "vel_max", "{:.1f}"),
-    ("발 미끄러짐 (%)", "planted_slip_pct", "{:.2f}"), ("바닥 관통 (%)", "penetration_pct", "{:.2f}"),
     ("발 최저점 (cm)", "sole_min_cm", "{:.1f}"), ("스윙 발 바닥 근접 (%)", "swing_low_pct", "{:.1f}"),
     ("CoM 지지 밖 (%)", "com_out_pct", "{:.1f}"), ("ZMP 지지 밖 (%)", "zmp_out_pct", "{:.1f}"),
     ("정적 불균형 (%)", "static_unbalanced_pct", "{:.1f}"), ("QC", "qc", "{}"),
@@ -74,16 +86,17 @@ METRIC_ROWS = [  # (label, metrics key, format)
     ("물리: 넘어짐 원인", "phys_fall_causes", "{}"), ("물리: 몸 위치 오차 (cm)", "phys_body_error_cm", "{:.1f}"),
     ("물리: 토크 한계 초과 (%)", "phys_saturated_pct", "{:.1f}"), ("물리 판정", "phys_ok", "{}"),
 ]
+METRIC_SECTIONS = {label for label, key, _ in METRIC_ROWS if key is None}
 # properties of the retarget itself: the table keeps them in physics mode (from the kinematic motion)
-RETARGET_ROWS = {"retarget_grade", "pose_err_deg", "contact_mismatch_pct", "joint_limit_pct", "self_collision_pct",
-                 "hand_obj_reach_pct", "hand_obj_err_cm"}
+RETARGET_ROWS = {"retarget_grade", "pose_err_deg", "contact_mismatch_pct", "hand_obj_reach_pct", "hand_obj_err_cm",
+                 "good_frames_pct", "bad_pose_pct", "bad_joint_pct", "bad_floating_pct", "bad_penetration_pct",
+                 "bad_skating_pct", "bad_collision_pct"}
 METRIC_NOTES = (
-    "RMSE: 기준과 겹치는 구간의 관절별 RMSE 중앙값(시간 오프셋 반영). 발 미끄러짐: 발바닥 전체가 붙은 채 0.3 m/s 이상으로 "
-    "0.1 s 이상 움직인 프레임 비율. 바닥 관통: 발 최저점 -2 cm 아래 프레임 비율. 스윙 발 바닥 근접: 가장 느린 발바닥 점까지 "
-    "0.5 m/s 넘게 움직이는 발이 그때의 바닥(디딤발 높이를 따라감) 1 cm 안을 지나는 비율(물리에서 발끝이 걸림). 물리 행: "
-    "시뮬레이션 결과(물리 모드, 또는 isaac_replay.py --physics / policy_replay.py 결과 파일)만 - 골반 보조 힘 평균(체중 대비, "
-    "MuJoCo 없음·GMT는 0), 넘어짐 수, 몸 위치 오차(MuJoCo만), 관절 토크 한계를 넘은 비율. 물리 모드에서는 다른 행도 시뮬레이션된 "
-    "동작으로 잽니다.")
+    "데이터 품질 (논문 기준): 프레임마다 자세 어긋남(팔다리·몸통이 사람과 10° 넘게 다름), 관절 한계(범위·속도 한계의 98 % "
+    "넘음), 발 뜸(사람은 딛고 멈췄는데 로봇 발이 1 cm 넘게 뜸), 바닥 뚫림(1 cm 넘게 들어감), 발 미끄러짐(사람은 딛고 "
+    "멈췄는데 10 cm/s 넘게 미끄러짐), 몸 겹침(3 cm 넘게 파고듦)을 보고, 하나도 없으면 무결함 프레임입니다. 부가 지표는 원인을 "
+    "찾을 때 봅니다. RMSE: 기준과 겹치는 구간의 관절별 RMSE 중앙값(시간 오프셋 반영). 물리 행: 시뮬레이션 결과만. 물리 "
+    "모드에서는 데이터 품질과 리타게팅 행 말고 다른 행도 시뮬레이션된 동작으로 잽니다.")
 # Every row of metric_table, by topic, with what it measures (the editor shows these on hover).
 METRIC_HELP = [
     ("기본", [
@@ -93,39 +106,46 @@ METRIC_HELP = [
                    "배율입니다(x0 = 보조 없음)."),
         ("길이 (s)", "모션 길이."),
     ]),
-    ("리타게팅 품질 (사람 모션을 리타게팅한 것만, 로봇끼리 같은 기준)", [
-        ("리타게팅 점수", "0–100 점과 등급(85 이상 좋음, 70 이상 보통, 그 밖은 나쁨). 아래 네 지표와 발 미끄러짐·정적 불균형·"
-                     "바닥 관통이 기준을 넘은 만큼 깎습니다. 무엇이 깎였는지는 인스펙터에 나옵니다(사용 설명서 "
-                     "\"리타게팅 품질 점수\")."),
+    (QUALITY_SECTION + ": 학습 데이터로 쓸 수 있는 프레임 비율. 동작 종류와 상관없이 같은 기준", [
+        (QUALITY_SECTION, "휴머노이드 모션 데이터 논문들이 쓰는 기준(PHUMA, GMR, PhysDiff 등)으로 프레임마다 문제를 봅니다. "
+                          "사람 모션을 리타게팅한 것만 잽니다. 보정 효과의 추천 보정도 이 기준으로 고릅니다."),
+        ("무결함 프레임 (%)", "아래 여섯 문제가 하나도 없는 프레임의 비율. 높을수록 좋은 데이터입니다. 데이터셋 전체는 모든 "
+                         "모션의 프레임을 합쳐 셉니다."),
+        ("자세 어긋남 (%)", "로봇의 허벅지·정강이·위팔·아래팔·몸통 중 하나라도 사람과 10° 넘게 다른 쪽을 가리키는 프레임 "
+                         "비율(PHUMA의 Motion Fidelity). 보정이 동작을 너무 바꾸면 여기서 늘어납니다."),
+        ("관절 한계 (%)", "어느 관절이든(손가락은 뺌) 가동 범위나 속도 한계의 98 %를 넘은 프레임 비율(PHUMA의 Joint "
+                       "Feasibility). 로봇이 그 동작을 그대로 할 수 없는 곳입니다."),
+        ("발 뜸 (%)", "사람은 발을 딛고 멈춰 있는데 로봇 발바닥이 바닥에서 1 cm 넘게 뜬 프레임 비율(PHUMA의 Non-Floating). "
+                    "바닥은 물리와 같은 높이 0입니다."),
+        ("바닥 뚫림 (%)", "발바닥이 바닥 아래로 1 cm 넘게 들어간 프레임 비율(PHUMA의 Non-Penetration, PhysDiff, GMR)."),
+        ("발 미끄러짐 (%)", "사람은 발을 딛고 멈춰 있는데 로봇 발이 10 cm/s 넘게 미끄러지는 프레임 비율(PHUMA의 "
+                         "Non-Skating, PhysDiff). 발뒤꿈치나 발끝으로 구르는 것은 미끄러짐이 아닙니다."),
+        ("몸 겹침 (%)", "로봇 몸끼리 3 cm 넘게 파고든 프레임 비율(충돌 형상 기준, 같은 손 안끼리는 뺌; GMR, NMR의 "
+                      "self-collision). 손이 엉덩이·몸통·다른 손을 뚫는 경우가 대부분입니다."),
+    ]),
+    (EXTRA_SECTION + ": 원인을 찾을 때 보는 값. 동작 종류에 따라 달라 데이터 품질에는 넣지 않음", [
+        (EXTRA_SECTION, "원인을 찾을 때 보는 값입니다. 동작 종류(걷기, 점프, 물건 들기)에 따라 정상 값이 달라서 좋은 "
+                        "데이터인지 판단하는 데는 쓰지 않습니다."),
+        ("리타게팅 점수", "0–100 점과 등급(85 이상 좋음, 70 이상 보통, 그 밖은 나쁨). 자세 재현 오차, 발 접촉 불일치 등이 "
+                     "기준을 넘은 만큼 깎는 RetLens 자체 점수입니다. 무엇이 깎였는지는 인스펙터에 나옵니다."),
         ("자세 재현 오차 (°)", "허벅지·정강이·위팔·아래팔(좌우)과 몸통(골반 → 양 어깨 가운데)이 사람과 다른 방향을 가리키는 "
                           "각도의 평균. 로봇의 크기·비율과 상관없이, 팔다리가 사람과 같은 쪽을 향하는지만 봅니다."),
         ("발 접촉 불일치 (%)", "사람과 로봇 중 한쪽 발만 바닥에 닿아 있는 프레임 비율(발마다). 닿음은 발목 높이·속도로 정하고, "
                            "기준은 각자의 다리 길이 단위입니다."),
-        ("관절 한계 걸림 (%)", "어느 관절이든(손가락 관절은 뺌) 가동 범위 끝(1° 안)에 붙어 있는 프레임 비율. 로봇 관절이 "
-                           "그 동작을 따라갈 만큼 돌지 못한다는 뜻입니다."),
-        ("자기 충돌 (%)", "로봇 몸끼리 3 cm 넘게 파고든 프레임 비율(모델의 충돌 형상 기준, 같은 손 안끼리는 뺌). 손이 "
-                        "엉덩이·몸통·다른 손을 뚫는 경우가 대부분입니다."),
-    ]),
-    ("물체 (물체가 있는 모션만: FBX 안의 물체, 따로 받은 물체 FBX, C3D 솔버 결과의 물체)", [
-        ("물체 닿음 재현 (%)", "사람 손(손바닥 가운데나 손가락 뿌리 중 하나)이 물체 표면 6 cm 안에 있는 프레임에서, 로봇의 같은 "
-                           "손(손바닥 점)도 6 cm에 사람 손바닥의 여유를 더한 거리 안에 있는 비율. 손가락으로 쥔 공도 셉니다. "
-                           "물체 위치는 사람 스켈레톤처럼 로봇 크기에 맞춰 옮기고, 물체 크기는 실제 그대로입니다."),
+        ("물체 닿음 재현 (%)", "물체가 있는 모션만. 사람 손(손바닥 가운데나 손가락 뿌리 중 하나)이 물체 표면 6 cm 안에 있는 "
+                           "프레임에서, 로봇의 같은 손(손바닥 점)도 6 cm에 사람 손바닥의 여유를 더한 거리 안에 있는 비율. "
+                           "손가락으로 쥔 공도 셉니다. 물체 위치는 사람 스켈레톤처럼 로봇 크기에 맞춰 옮기고, 물체 크기는 "
+                           "실제 그대로입니다."),
         ("손–물체 거리 (cm)", "같은 프레임들에서 로봇 손바닥 점과 그 물체 표면 사이 거리의 평균(여유를 빼지 않은 값). 크면 "
                             "리타겟된 손이 물체를 잡지 못합니다(팔 길이·비율 차이)."),
-    ]),
-    ("매끄러움 (클수록 떨림)", [
-        ("관절 가속도 (rad/s²)", "모든 관절 각가속도 크기의 평균."),
+        ("관절 가속도 (rad/s²)", "모든 관절 각가속도 크기의 평균. 클수록 떨림."),
         ("관절 저크 (rad/s³)", "각가속도 변화율 크기의 평균. 떨림에 가장 민감합니다."),
         ("최대 관절속도 (rad/s)", "가장 빨리 움직인 관절의 속도."),
-    ]),
-    ("발·바닥", [
-        ("발 미끄러짐 (%)", "발바닥 전체가 바닥에 붙은 채 0.3 m/s 이상으로 0.1 s 이상 움직인 프레임 비율."),
-        ("바닥 관통 (%)", "발 최저점이 바닥 아래 2 cm보다 깊은 프레임 비율."),
         ("발 최저점 (cm)", "클립 전체에서 발이 가장 낮게 내려간 높이. 음수면 바닥 아래입니다."),
         ("스윙 발 바닥 근접 (%)", "0.5 m/s 넘게 움직이는 발이 바닥(디딤발 높이를 따라감) 1 cm 안을 지나는 비율. "
                              "높으면 물리에서 발끝이 걸려 비틀거립니다."),
     ]),
-    ("균형 (발이 닿은 프레임 기준)", [
+    ("부가: 균형 (발이 닿은 프레임 기준)", [
         ("CoM 지지 밖 (%)", "질량중심(CoM)의 바닥 투영이 지지다각형 밖인 비율. 걷는 중에는 정상 동작도 높게 나옵니다."),
         ("ZMP 지지 밖 (%)", "ZMP가 지지다각형 밖인 비율."),
         ("정적 불균형 (%)", "몸이 거의 멈춰 있는데(CoM < 0.1 m/s) CoM 투영이 지지다각형 밖 2 cm 넘게 0.2 s 이상 있는 "
@@ -136,7 +156,7 @@ METRIC_HELP = [
         ("기준 대비 전체 RMSE (°)", "같은 방식으로 모든 관절의 RMSE 중앙값."),
         ("QC", "검증 결과: PASS / WARN / FAIL (사용 설명서의 \"검증(QC) 기준\")."),
     ]),
-    ("물리 (시뮬레이션 결과에만)", [
+    ("부가: 물리 (시뮬레이션 결과에만, 동작 종류에 따라 다름)", [
         ("물리: 보조 힘 (체중 %)", "골반을 받쳐 준 보조 힘의 평균, 체중 대비(보조 힘 모드: MuJoCo, Isaac). MuJoCo 균형 제어 "
                                 "없음·GMT는 보조 힘이 없어 0입니다."),
         ("물리: 넘어짐", "시뮬레이션에서 넘어진 횟수(클립 안). 넘어지면 그 시각의 원본 자세로 다시 시작해 셉니다."),
@@ -153,11 +173,31 @@ METRIC_HELP_FOOTER = "물리 모드에서는 물리 행 말고 다른 행도 시
 METRIC_DESC = {name: desc for _, rows in METRIC_HELP for name, desc in rows}
 
 
-def retarget_text(foot_flat: bool, swing_clearance_cm: float, self_collision: bool) -> str:
+def quality_text(m: dict, top: int = 3) -> str:
+    """'61% · 문제: 발 미끄러짐 22%, 발 뜸 18%': a motion's 무결함 프레임 and its largest problems (retlens.data_quality)."""
+    from ..data_quality import CRITERIA, KEYS, fmt
+
+    good = m.get("good_frames_pct")
+    if good is None:
+        return "-"
+    left = sorted(((m.get(KEYS[k]) or 0.0, ko) for k, ko, *_ in CRITERIA), reverse=True)
+    left = [f"{ko} {fmt(v)}%" for v, ko in left[:top] if v >= 0.5]
+    return f"{fmt(good)}%" + (f" · 문제: {', '.join(left)}" if left else " · 문제 없음")
+
+
+def retarget_text(foot_flat: bool, swing_clearance_cm: float, self_collision: bool, optimize: bool = False) -> str:
     """'디딤발 평평 + 스윙 발 2 cm' / '보정 없음': the corrections a motion was retargeted with."""
-    on = [name for name, yes in (("디딤발 평평", foot_flat), (f"스윙 발 {swing_clearance_cm:g} cm", swing_clearance_cm > 0),
-                                 ("자기 관통", self_collision)) if yes]
+    swing = float(swing_clearance_cm or 0.0)
+    on = [name for name, yes in (("디딤발 평평", foot_flat), (f"스윙 발 {swing:g} cm", swing > 0),
+                                 ("품질 최적화", optimize), ("자기 관통", self_collision)) if yes]
     return " + ".join(on) or "보정 없음"
+
+
+def retarget_values(r: dict | None) -> tuple:
+    """(foot_flat, swing_clearance_cm, self_collision, optimize) of a motion's Item.retarget (or a saved one)."""
+    r = r or {}
+    return (bool(r.get("foot_flat")), float(r.get("swing_clearance_cm") or 0.0), bool(r.get("self_collision")),
+            bool(r.get("optimize")))
 
 
 def rel(path: str) -> str:
@@ -193,8 +233,8 @@ def human_scale(item: Item) -> float:
 
 def decimate(mesh, cell: float):
     """Vertex clustering on a cell-sized grid: enough detail for a viewer, far fewer
-    bytes to send per robot (the G1 STLs are 18.5 MB)."""
-    import trimesh
+    bytes to send per robot (the G1 STLs are 18.5 MB). A Mesh (mjcf_draw), so drawing the robot needs no trimesh."""
+    from .mjcf_draw import Mesh
 
     v, f = np.asarray(mesh.vertices), np.asarray(mesh.faces)
     _, inv = np.unique(np.floor(v / cell).astype(np.int64), axis=0, return_inverse=True)
@@ -206,19 +246,104 @@ def decimate(mesh, cell: float):
     nf = inv[f]
     nf = nf[(nf[:, 0] != nf[:, 1]) & (nf[:, 1] != nf[:, 2]) & (nf[:, 0] != nf[:, 2])]
     _, first = np.unique(np.sort(nf, axis=1), axis=0, return_index=True)
-    return trimesh.Trimesh(nv, nf[np.sort(first)], process=False)
+    return Mesh(nv, nf[np.sort(first)])
 
 
 G1_HEIGHT = 1.325  # m: the built-in G1's height, the size the view's distances were set for
 
 
+DRAWING_CACHE = paths.cache_dir("drawing")
+
+
+def drawing_cache_key(path: str, cell: float) -> str:
+    """What a URDF's drawing depends on: the URDF's text, the size and time of each mesh file it names (found as
+    yourdfpy finds them: beside the URDF, package:// paths from its folder up), the grid and the yourdfpy version."""
+    import hashlib
+    from importlib import metadata
+
+    from .mjcf_draw import DRAWING_VERSION
+
+    with open(path, "rb") as f:
+        text = f.read()
+    h = hashlib.sha1(text)
+    h.update(f"|{DRAWING_VERSION}|{cell:.6g}|".encode())
+    try:
+        h.update(metadata.version("yourdfpy").encode())
+    except Exception:  # noqa: BLE001 - no package metadata (frozen): the RetLens version stands for it
+        from .. import __version__
+
+        h.update(__version__.encode())
+    here = os.path.dirname(os.path.abspath(path))
+    for name in sorted(set(re.findall(rb'filename\s*=\s*"([^"]+)"', text))):
+        rel = name.decode("utf-8", "replace")
+        tries = [os.path.join(here, rel)]
+        if rel.startswith("package://"):
+            rest = rel[len("package://"):]
+            tail = rest.split("/", 1)[1] if "/" in rest else rest
+            up = here
+            for _ in range(4):
+                tries += [os.path.join(up, rest), os.path.join(up, tail)]
+                up = os.path.dirname(up)
+        found = next((p for p in tries if os.path.isfile(p)), None)
+        st = os.stat(found) if found else None
+        h.update(f"|{rel}|{found}|{st.st_size if st else -1}|{st.st_mtime_ns if st else -1}".encode())
+    return h.hexdigest()[:20]
+
+
 def load_robot_urdf(path: str, cell: float = 0.004, log: Callable = print):
-    """The robot URDF with meshes simplified on a cell-sized grid (0 = full detail)."""
+    """The robot URDF with meshes simplified on a cell-sized grid (0 = full detail), as a Drawing (mjcf_draw).
+    Kept in the drawing cache: the URDF and its meshes are read again (yourdfpy and trimesh, seconds) only when one
+    of its files changes."""
+    from . import mjcf_draw
+
+    key = cache = None
+    try:
+        key = drawing_cache_key(path, cell)
+        cache = os.path.join(DRAWING_CACHE, f"{os.path.splitext(os.path.basename(path))[0]}_{key}.npz")
+        if os.path.isfile(cache):
+            d = mjcf_draw.load_drawing(cache, key)
+            if d is not None:
+                n = sum(len(m.faces) for m in d.scene.geometry.values())
+                log(f"robot meshes from the drawing cache: {n} triangles ({cell * 1000:g} mm grid)")
+                return d
+    except Exception as e:  # noqa: BLE001 - an unreadable cache: read the URDF as before
+        log(f"robot drawing cache not used ({type(e).__name__}: {e})")
     import yourdfpy
 
     urdf = yourdfpy.URDF.load(path, build_scene_graph=True, load_meshes=True, build_collision_scene_graph=False,
                               load_collision_meshes=False)
-    return _simplified(urdf, cell, log)
+    d = mjcf_draw.freeze(_simplified(urdf, cell, log))
+    if cache:
+        try:
+            mjcf_draw.save_drawing(d, cache, key)
+        except Exception as e:  # noqa: BLE001 - a folder that cannot be written: drawn the slow way next time too
+            log(f"robot drawing cache not written ({type(e).__name__}: {e})")
+    return d
+
+
+def part_regions(robots: RobotBatch, prof) -> list[str]:
+    """Body regions of the drawn parts (겹쳐 비교 per region) from the robot's limbs (robot_profile), so a robot
+    whose link names say nothing of left / right still has them; names the model does not know keep the guess from
+    the name (as do all of them when MuJoCo or the limbs are missing)."""
+    try:
+        region, model = prof.parts.region, prof.model()
+    except Exception:
+        return list(robots.part_regions)
+    import mujoco as mj
+
+    out = []
+    for name, guess in zip(robots.part_names, robots.part_regions):
+        b = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, name)
+        if b < 0 and "__" in name:  # a virtual link of the MJCF drawing: <body>__<joint>
+            b = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, name.split("__")[0])
+        if b < 0:
+            out.append(guess)
+        elif b in region:
+            side, kind, _ = region[b]
+            out.append(("왼" if side == "left" else "오른") + ("다리" if kind == "leg" else "팔"))
+        else:
+            out.append(REGIONS[0])
+    return out
 
 
 def load_robot_drawing(robot: str | None, urdf: str | None = None, cell: float = 0.004, log: Callable = print):
@@ -257,6 +382,7 @@ class SceneOptions:
     foot_flat: bool = False
     swing_clearance_cm: float = 0.0
     self_collision: bool = False
+    optimize: bool = False  # 품질 최적화 (retlens.quality_opt)
     fps: float = 30.0
     csv_fps: float = 30.0
     smpl_model_dir: str | None = None
@@ -283,6 +409,8 @@ def add_scene_arguments(ap) -> None:
                     help="lift swing feet of retargeted inputs to at least CM off the floor (0 = off; 2 recommended)")
     ap.add_argument("--self-collision", action="store_true",
                     help="retargeted inputs: push apart robot parts that go through each other (hands into hips)")
+    ap.add_argument("--optimize", action="store_true",
+                    help="retargeted inputs: 품질 최적화, every frame moved a little towards the 데이터 품질 criteria")
     ap.add_argument("--fps", type=float, default=30.0, help="retarget output frame rate")
     ap.add_argument("--csv-fps", type=float, default=30.0, help="frame rate of Unitree csv files")
     ap.add_argument("--smpl-model-dir", default=None,
@@ -313,7 +441,7 @@ def scene_options(args) -> SceneOptions:
     return SceneOptions(robot=args.robot or settings.robot_spec(s), urdf=args.urdf, smooth=args.smooth,
                         foot_flat=getattr(args, "foot_flat", False),
                         swing_clearance_cm=args.swing_clearance, self_collision=getattr(args, "self_collision", False),
-                        fps=args.fps, csv_fps=args.csv_fps, smpl_model_dir=smpl, max_shift=args.max_shift,
+                        optimize=getattr(args, "optimize", False), fps=args.fps, csv_fps=args.csv_fps, smpl_model_dir=smpl, max_shift=args.max_shift,
                         physics_config=args.physics_config, isaac_accept_eula=args.isaac_accept_eula,
                         video_dir=args.video_dir or settings.video_dir(s), library=args.library,
                         balance=getattr(args, "balance", "harness"))
@@ -628,6 +756,7 @@ class MotionScene:
                                     accept_eula=self.opts.isaac_accept_eula, log=self.log)
         self.policy = policy_runner.PolicyRunner(POLICY_CACHE, physics_config=self.opts.physics_config, log=self.log,
                                                  robot=self.opts.robot)
+        self.videos = VideoRunner(log=self.log)  # 동영상 저장: MuJoCo draws them (Isaac's: self.runner, 개발용)
         self.robots = RobotBatch(server, urdf)  # every robot's meshes, posed together each tick
         self._robot_regions()
         # name tags: drawn by the view page (TAG_JS) from TAG_NODE's text (_send_tags); tag_selected: the motion the
@@ -681,7 +810,7 @@ class MotionScene:
             prepare: Callable[[Item], None] | None = None, record: bool = True) -> Item:
         """Load (retarget when needed) and show a motion file; raises on failure.
         retarget: this motion's corrections instead of the 리타게팅 menu's ({smooth_hz, foot_flat,
-        swing_clearance_cm, self_collision}, any of them; a saved work session). color: its colour when no other
+        swing_clearance_cm, self_collision, optimize}, any of them; a saved work session). color: its colour when no other
         open motion has it. prepare(item): runs before the motion is shown (offset, visibility, labels, which it then
         sets itself: _find_labels looks next to the motion), so the first frame and the one "items" event already
         have them; an exception from it is raised and the motion is not shown."""
@@ -692,7 +821,8 @@ class MotionScene:
         item = load_item(path, robot=o.robot, smooth=float(r.get("smooth_hz", o.smooth)), fps=o.fps, csv_fps=o.csv_fps,
                          smpl_model_dir=o.smpl_model_dir, swing_clearance=swing / 100.0,
                          foot_flat=bool(r.get("foot_flat", o.foot_flat)),
-                         self_collision=bool(r.get("self_collision", o.self_collision)), log=self.log)
+                         self_collision=bool(r.get("self_collision", o.self_collision)), log=self.log,
+                         optimize=bool(r.get("optimize", o.optimize)))
         self._check_robot(item)
         compute_metrics(item, self.fk, self.limits)
         if prepare is None:
@@ -721,29 +851,7 @@ class MotionScene:
         return item
 
     def _robot_regions(self) -> None:
-        """Body regions of the drawn parts (겹쳐 비교 per region) from the robot's limbs
-        (robot_profile), so a robot whose link names say nothing of left / right still has them;
-        names the model does not know keep the guess from the name."""
-        try:
-            prof = self.robot_profile
-            region, model = prof.parts.region, prof.model()
-        except Exception:  # MuJoCo missing / parts not found: the names' guess stays
-            return
-        import mujoco as mj
-
-        out = []
-        for name, guess in zip(self.robots.part_names, self.robots.part_regions):
-            b = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, name)
-            if b < 0 and "__" in name:  # a virtual link of the MJCF drawing: <body>__<joint>
-                b = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, name.split("__")[0])
-            if b < 0:
-                out.append(guess)
-            elif b in region:
-                side, kind, _ = region[b]
-                out.append(("왼" if side == "left" else "오른") + ("다리" if kind == "leg" else "팔"))
-            else:
-                out.append(REGIONS[0])
-        self.robots.part_regions = out
+        self.robots.part_regions = part_regions(self.robots, self.robot_profile)
 
     def _check_robot(self, item: Item) -> None:
         """A robot motion made for another robot (its file says so, or few of its joints are this
@@ -1089,7 +1197,7 @@ class MotionScene:
         rules = rules or autolabel.rules_file()
         try:
             if not rules:
-                raise ValueError("자동 라벨 규칙 파일이 정해지지 않았습니다 (인스펙터 > 라벨 > 규칙 파일...)")
+                raise ValueError("자동 라벨 규칙 파일이 정해지지 않았습니다 (환경 설정이나 인스펙터 > 라벨 > 규칙 파일...)")
             return autolabel.label_motion(self._skeleton(item), rules, duration=item.robot.duration)
         except Exception as e:
             return motion_labels.MotionLabels(path=rules or "", error=str(e) or type(e).__name__,
@@ -1786,20 +1894,22 @@ class MotionScene:
         """How human motions opened from now on are retargeted (each motion keeps its own, Item.retarget)."""
         o = self.opts
         return {"smooth_hz": o.smooth, "foot_flat": o.foot_flat, "swing_clearance_cm": o.swing_clearance_cm,
-                "self_collision": o.self_collision}
+                "self_collision": o.self_collision, "optimize": o.optimize}
 
     # ---------------------------------------------------------------- 이 모션의 보정 (B1)
-    def _load_with(self, item: Item, foot_flat: bool, swing_clearance_cm: float, self_collision: bool) -> Item:
+    def _load_with(self, item: Item, foot_flat: bool, swing_clearance_cm: float, self_collision: bool,
+                   optimize: bool = False) -> Item:
         """This human motion's file retargeted with these corrections (cached like any retarget), measured."""
         o, r = self.opts, item.retarget
         new = load_item(item.source, robot=o.robot, smooth=r.get("smooth_hz", o.smooth), fps=o.fps, csv_fps=o.csv_fps,
                         smpl_model_dir=o.smpl_model_dir, swing_clearance=float(swing_clearance_cm) / 100.0,
-                        foot_flat=bool(foot_flat), self_collision=bool(self_collision), log=self.log)
+                        foot_flat=bool(foot_flat), self_collision=bool(self_collision), log=self.log,
+                        optimize=bool(optimize))
         compute_metrics(new, self.fk, self.limits)
         return new
 
     def retarget_again(self, item: Item, foot_flat: bool | None = None, swing_clearance_cm: float | None = None,
-                       self_collision: bool | None = None) -> Item:
+                       self_collision: bool | None = None, optimize: bool | None = None) -> Item:
         """Retarget this human motion again with other corrections (each left out: its own) and put the new
         one in its place: same name, colour, time offset, visibility and labels. The new one remembers the
         corrections and score it replaced (info["previous_retarget"]). Takes as long as a retarget (cached
@@ -1812,9 +1922,12 @@ class MotionScene:
         if not 0.0 <= float(sw) <= SWING_MAX_CM:  # as add / set_retarget (a session reads it back clamped)
             raise ValueError(f"swing_clearance_cm must be 0 (off) to {SWING_MAX_CM:g}")
         scol = r.get("self_collision", False) if self_collision is None else self_collision
-        new = self._load_with(item, ff, sw, scol)
+        opt = r.get("optimize", False) if optimize is None else optimize
+        new = self._load_with(item, ff, sw, scol, opt)
         new.info["previous_retarget"] = {**{k: r.get(k) for k in ("foot_flat", "swing_clearance_cm", "self_collision")},
-                                         "score": item.metrics.get("retarget_score")}
+                                         "optimize": bool(r.get("optimize", False)),
+                                         "score": item.metrics.get("retarget_score"),
+                                         "good": item.metrics.get("good_frames_pct")}
         if not self._put_in_place(item, new):
             raise ValueError(f"{item.label}: 이미 제거된 모션입니다")
         self.log(f"retargeted again {new.label}: {new.kind} (score {item.metrics.get('retarget_score')} -> "
@@ -1876,29 +1989,85 @@ class MotionScene:
             elif s.get("item") is old:
                 s["item"] = new
 
-    def recommend_retarget(self, item: Item, progress: Callable[[int, int, str], None] | None = None) -> list[dict]:
-        """추천 보정: this motion retargeted with each of the 8 combinations of the three corrections (디딤발 평평,
-        스윙 발 보정 at the recommended clearance, 자기 관통 보정), ranked by 리타게팅 점수 (best first). Slow the
-        first time (8 retargets), cached after. progress(done, total, text) between combinations."""
-        if not item.retarget:
-            raise ValueError(f"{item.label}: 리타게팅한 사람 모션이 아닙니다")
-        combos = [(ff, sw, scol) for ff in (False, True) for sw in (0.0, SWING_CLEARANCE_CM) for scol in (False, True)]
-        out = []
-        for k, (ff, sw, scol) in enumerate(combos):
-            text = retarget_text(ff, sw, scol)
+    def correction_effect(self, items: list[Item], setting_names: list[str] | None = None,
+                          controllers: list[str] | None = None,
+                          progress: Callable[[int, int, str], None] | None = None,
+                          cancel: Callable[[], bool] | None = None) -> dict:
+        """보정 효과 and 추천 보정 (retlens.correction_effect) of these human motions: each retargeted in each setting
+        (보정 없음 always, first; the corrections put on its cached retarget) and its 데이터 품질 (무결함 프레임 and the
+        problems, retlens.data_quality); each motion's 추천 보정 (the most 무결함 프레임); and, 부가, 보정 없음 and 추천
+        played by each controller asked for (default: 보조 힘 where it can run; [] = no physics) on the physics
+        mode's runner (cached). progress(done, total, text) before each step; cancel() -> True stops after the step
+        under way (the motions done before are kept). Returns {"rows", "summary", "sentences", "picks", "keys",
+        "controllers", "settings", "unavailable", "skipped", "cancelled"}; rows hold each motion's 추천 again as
+        setting "pick"."""
+        from .. import correction_effect as ce
+
+        humans = [it for it in items if it.retarget]
+        if not humans:
+            raise ValueError("보정 효과는 리타게팅한 사람 모션에서만 잴 수 있습니다")
+        names = ["none", *dict.fromkeys(s for s in (setting_names or ce.DEFAULT) if s != "none")]
+        bad = [s for s in names if s not in ce.CORRECTIONS]
+        if bad:
+            raise ValueError(f"알 수 없는 설정: {', '.join(bad)} (가능: {', '.join(ce.CORRECTIONS)})")
+        asked = ["harness"] if controllers is None else list(dict.fromkeys(controllers))
+        unavailable = {c: ("알 수 없는 물리" if c not in ce.CONTROLLERS else self.balance_problem(c)) for c in asked}
+        unavailable = {c: why for c, why in unavailable.items() if why}
+        checks = [c for c in ce.CONTROLLERS if c in asked and c not in unavailable]
+        per_motion = ce.steps(names, checks)
+        total = len(humans) * per_motion
+        rows, picks, cancelled = [], {}, False
+        step = 0
+
+        def say(text: str) -> None:
             if progress:
-                progress(k, len(combos), text)
-            m = self._load_with(item, ff, sw, scol).metrics
-            out.append({"foot_flat": ff, "swing_clearance_cm": sw, "self_collision": scol, "text": text,
-                        "score": m.get("retarget_score"), "grade": m.get("retarget_grade")})
-        if progress:
-            progress(len(combos), len(combos), "")
-        return sorted(out, key=lambda c: -(c["score"] if c["score"] is not None else -1.0))
+                progress(step, total, text)
+
+        for n_done, it in enumerate(humans):
+            def say_(text, k, base=n_done * per_motion):
+                nonlocal step
+                step = base + k
+                say(text)
+
+            try:
+                mine, p = ce.measure_motion(
+                    it.label, names, lambda ff, sw, sc, opt, it=it: self._load_with(it, ff, sw, sc, opt),
+                    lambda item, c: self._physics_metrics(item, c, cancel), checks, cancel, say_)
+            except policy_runner.Cancelled:
+                cancelled = True
+                break
+            for r in mine:
+                r["source"] = it.source
+            if p["setting"] is not None:
+                picks[it.label] = p
+            rows.extend(mine)
+        step = total if not cancelled else step
+        say("")
+        summary = ce.summarize(rows)
+        keys = ce.physics_keys(checks)
+        return {"rows": rows, "summary": summary, "sentences": ce.explain(rows, picks, summary, keys),
+                "picks": picks, "keys": keys, "controllers": checks, "settings": names, "unavailable": unavailable,
+                "skipped": [it.label for it in items if not it.retarget], "cancelled": cancelled}
+
+    def _physics_metrics(self, item: Item, controller: str, cancel: Callable[[], bool] | None = None) -> dict:
+        """One MuJoCo run of this motion on the physics mode's runner (cached; queued behind its runs) and its
+        metrics. Raises policy_runner.Cancelled once cancel() is True (the run goes on, and is cached), RuntimeError
+        when it failed."""
+        ended = threading.Event()
+        job = self.policy.request(item.robot, controller, on_done=lambda _job: ended.set(), info={
+            "label": item.label, "kind": item.kind, "source": item.source, **item.retarget})
+        while not ended.wait(0.2):
+            if cancel and cancel():
+                raise policy_runner.Cancelled()
+        if job.state != "done" or not job.result:
+            raise RuntimeError(job.message or f"MuJoCo {job.state}")
+        with open(job.result[:-4] + ".json", encoding="utf-8") as f:
+            return json.load(f)["policy_replay"]
 
     def set_retarget(self, foot_flat: bool | None = None, swing_clearance_cm: float | None = None,
-                     self_collision: bool | None = None) -> dict:
+                     self_collision: bool | None = None, optimize: bool | None = None) -> dict:
         """리타게팅 보정 for the human motions opened from now on: 디딤발 평평 (foot_flat),
-        스윙 발 보정 (swing_clearance_cm, 0 = off) and 자기 관통 보정 (self_collision). Open motions
+        스윙 발 보정 (swing_clearance_cm, 0 = off), 품질 최적화 (optimize) and 자기 관통 보정 (self_collision). Open motions
         keep how they were made, so opening the same file again shows the two side by side. A swing outside
         0..SWING_MAX_CM (or NaN) raises ValueError before anything is changed."""
         if swing_clearance_cm is not None:
@@ -1911,9 +2080,12 @@ class MotionScene:
             self.opts.swing_clearance_cm = swing
         if self_collision is not None:
             self.opts.self_collision = bool(self_collision)
+        if optimize is not None:
+            self.opts.optimize = bool(optimize)
         r = self.retarget_settings()
         self.log(f"retarget settings for motions opened next: foot-flat {'on' if r['foot_flat'] else 'off'}, "
                  f"swing clearance {r['swing_clearance_cm']:g} cm, "
+                 f"optimize {'on' if r['optimize'] else 'off'}, "
                  f"self-collision {'on' if r['self_collision'] else 'off'}")
         self.emit("status")
         return r
@@ -2307,7 +2479,10 @@ class MotionScene:
         return self._phys_errors.get(self.phys_key, "")
 
     def balance_problem(self, mode: str) -> str:
-        """'' when this 균형 제어 can run here, else why not (Isaac: checked when a run starts)."""
+        """'' when this 균형 제어 can run here, else why not (Isaac: checked when a run starts; a developer option,
+        환경 설정 > 개발용)."""
+        if mode == "isaac" and not settings.load().dev_isaac:
+            return DEV_ISAAC_OFF
         return self.robot_physics_problem(mode) or ("" if mode == "isaac" else self.policy.problem(mode))
 
     def robot_physics_problem(self, mode: str) -> str:
@@ -2378,10 +2553,10 @@ class MotionScene:
         self.emit("status")
 
     def _cancel(self, job) -> None:
-        (self.policy if job.kind == "policy" else self.runner).cancel(job)
+        (self.policy if job.kind == "policy" else self.videos if self.videos.owns(job) else self.runner).cancel(job)
 
     def cancel_jobs(self) -> None:
-        """Stop every queued or running job (Isaac physics runs and videos, MuJoCo runs)."""
+        """Stop every queued or running job (MuJoCo runs and videos, Isaac runs and recordings)."""
         for it in list(self.items):
             for job in [*it.handles.get("phys_jobs", {}).values(), it.handles.get("video_job")]:
                 if job is not None and job.active:
@@ -2389,11 +2564,12 @@ class MotionScene:
         self.emit("status")
 
     def jobs_busy(self) -> bool:
-        return self.runner.busy() or self.policy.busy()
+        return self.runner.busy() or self.policy.busy() or self.videos.busy()
 
     def shutdown(self) -> None:
         """Stop the job workers and any running Isaac process (call on exit)."""
         self.policy.shutdown()
+        self.videos.shutdown()
         self.runner.shutdown()
 
     def shown(self, item: Item) -> Item:
@@ -2815,30 +2991,61 @@ class MotionScene:
         return [(t, CAUSE_KO.get(diag.get(round(t, 3)), "")) for t in p.get("fall_times_s") or []]
 
     # ---------------------------------------------------------------- video
-    def save_video(self, item: Item) -> PhysicsJob:
-        """Queue an Isaac recording of this motion (its physics result in physics mode; with a
-        MuJoCo 균형 제어, Isaac replays the MuJoCo result as it is); raises when Isaac Sim is not
-        found, or when the MuJoCo result is not there yet."""
+    def _video_source(self, item: Item, isaac: bool) -> tuple:
+        """(robot motion to record, file-name mode, caption text, Isaac --physics) for a video of this motion: the
+        motion itself, or in physics mode its result (MuJoCo or Isaac); raises when the result is not there yet."""
+        physics = self.physics_on and not self.is_sim_result(item)
+        if not physics:
+            return item.robot, "kinematic", "기구학 재생", False
+        if isaac and self.balance == "isaac":  # Isaac records its own simulation
+            return item.robot, f"physics_x{self.assist:g}", f"물리: {self.mode_label()}", True
+        shown = self.shown(item)
+        if shown is item:  # no result: still to come, or never (failed, cancelled, cannot run here)
+            job = item.handles.get("phys_jobs", {}).get(self.phys_key)
+            name = self.mode_label()
+            if job is not None and job.state == "failed":
+                raise RuntimeError(f"{name} 계산이 실패해 녹화할 수 없습니다: {job.message or job.stage}")
+            if job is not None and job.state == "cancelled":
+                raise RuntimeError(f"{name} 계산을 취소해 결과가 없습니다. 물리 모드를 다시 켜면 다시 계산합니다")
+            if job is None and self.phys_error:
+                raise RuntimeError(f"{name}을(를) 실행할 수 없어 녹화할 수 없습니다: {self.phys_error}")
+            raise RuntimeError(f"{name} 결과가 아직 없습니다. 계산이 끝나면 다시 저장하세요")
+        mode = f"mujoco_{self.balance}" if self.balance != "isaac" else f"physics_x{self.assist:g}"
+        return shown.robot, mode, f"물리: {self.mode_label()}", False
+
+    def save_video(self, item: Item, engine: str = "mujoco") -> PhysicsJob:
+        """Queue a video of this motion (its physics result in physics mode) in the video folder. engine "mujoco"
+        (동영상 저장): drawn with MuJoCo on this robot's own model, the human skeleton beside it, a caption with the
+        time, the labels and the problems. "isaac": recorded in Isaac Sim (a developer option, 환경 설정 > 개발용;
+        raises when it is off or Isaac Sim is not found). Raises when the physics result is not there yet."""
+        if engine not in ("mujoco", "isaac"):
+            raise ValueError("engine must be 'mujoco' or 'isaac'")
+        if engine == "isaac":
+            return self._save_video_isaac(item)
+        robot, mode, what, _ = self._video_source(item, False)
+        stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", item.label).strip("_") or "motion"
+        prof = self.robot_profile
+        spec = VideoSpec(title=item.label, robot=robot, model=prof.mjcf, model_digest=prof.digest, what=what,
+                         human=measured_human(item), ref=item.robot, labels=item.labels, problems=self.problems(item),
+                         problem_names=PROBLEM_NAMES)
+        path = os.path.join(self.opts.video_dir, f"{stem}_{mode}_{video_key(spec)[:6]}.mp4")
+        job = self.videos.request(spec, path, on_done=lambda j, it=item: self._video_done(it, j))
+        item.handles["video_job"] = job
+        self.log(f"video {'queued' if job.active else 'exists'}: {item.label} ({what})")
+        self.emit("item", item)
+        self.emit("status")
+        return job
+
+    def _save_video_isaac(self, item: Item) -> PhysicsJob:
+        """An Isaac recording (개발용): its physics result in physics mode; with a MuJoCo 균형 제어, Isaac replays
+        the MuJoCo result as it is."""
+        if not settings.load().dev_isaac:
+            raise RuntimeError(DEV_ISAAC_OFF)
         why = self.robot_physics_problem("isaac")
         if why:  # Isaac would record NVIDIA's G1 in this robot's place
             raise RuntimeError(why)
-        physics = self.physics_on and not self.is_sim_result(item)
-        robot, mode, what = item.robot, "kinematic", "kinematic"
-        if physics and self.balance != "isaac":
-            shown = self.shown(item)
-            if shown is item:  # no result: still to come, or never (failed, cancelled, cannot run here)
-                job = item.handles.get("phys_jobs", {}).get(self.phys_key)
-                if job is not None and job.state == "failed":
-                    raise RuntimeError(f"{BALANCE[self.balance]} 계산이 실패해 녹화할 수 없습니다: {job.message or job.stage}")
-                if job is not None and job.state == "cancelled":
-                    raise RuntimeError(f"{BALANCE[self.balance]} 계산을 취소해 결과가 없습니다. 물리 모드를 다시 켜면 "
-                                       "다시 계산합니다")
-                if job is None and self.phys_error:
-                    raise RuntimeError(f"{BALANCE[self.balance]}을(를) 실행할 수 없어 녹화할 수 없습니다: {self.phys_error}")
-                raise RuntimeError(f"{BALANCE[self.balance]} 결과가 아직 없습니다. 계산이 끝나면 다시 저장하세요")
-            robot, mode, what, physics = shown.robot, f"mujoco_{self.balance}", f"MuJoCo {self.balance}", False
-        elif physics:
-            mode = what = f"physics_x{self.assist:g}"
+        robot, mode, what, physics = self._video_source(item, True)
+        mode = "isaac_" + mode
         stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", item.label).strip("_") or "motion"
         human = item.source if item.human is not None else None
         if item.info.get("solved_motion"):  # C3D: Isaac draws a human in its file's own frame, so use the solved skeleton
@@ -2852,7 +3059,7 @@ class MotionScene:
                                         smpl_model_dir=self.opts.smpl_model_dir,
                                         on_done=lambda j, it=item: self._video_done(it, j))
         item.handles["video_job"] = job
-        self.log(f"video {'queued' if job.active else 'exists'}: {item.label} ({what})")
+        self.log(f"Isaac video {'queued' if job.active else 'exists'}: {item.label} ({what})")
         self.emit("item", item)
         self.emit("status")
         return job
@@ -2870,7 +3077,7 @@ class MotionScene:
         if job.state == "running":
             return f"동영상: {job.stage} {100 * job.progress:.0f}% ({time.time() - job.started:.0f}초)"
         if job.state == "queued":
-            return "동영상: 대기 중 (Isaac 작업은 한 번에 하나씩 돕니다)"
+            return "동영상: 대기 중 (한 번에 하나씩 만듭니다)"
         return f"동영상: {job.stage}" + (f": {job.message}" if job.message and job.message != job.stage else "")
 
     def video_file(self, item: Item) -> str | None:
@@ -2886,6 +3093,8 @@ class MotionScene:
         res = item.info.get("ik_position_residual")
         if res:
             rows.append(("IK 잔차(평균)", ", ".join(f"{k} {v['mean_cm']} cm" for k, v in res.items())))
+        if m.get("good_frames_pct") is not None:  # 데이터 품질 (retlens.data_quality)
+            rows.append(("무결함 프레임", quality_text(m)))
         if m.get("retarget_grade"):  # retlens.retarget_quality
             from ..retarget_quality import SCORE_LABELS
 
@@ -2894,10 +3103,11 @@ class MotionScene:
             rows.append(("리타게팅 점수", m["retarget_grade"] + (f" · 감점: {lost}" if lost else " · 감점 없음")))
             prev = item.info.get("previous_retarget")
             if prev:  # retargeted again here (retarget_again): what it replaced
-                before = prev.get("score")
-                rows.append(("다시 리타게팅", f"{retarget_text(prev['foot_flat'], prev['swing_clearance_cm'], prev['self_collision'])}"
-                             f" → {retarget_text(item.retarget['foot_flat'], item.retarget['swing_clearance_cm'], item.retarget['self_collision'])}"
-                             + (f" · 점수 {before:.0f} → {m.get('retarget_score', 0):.0f}" if before is not None else "")))
+                before, good = prev.get("good"), m.get("good_frames_pct")
+                rows.append(("다시 리타게팅", f"{retarget_text(*retarget_values(prev))} → "
+                             f"{retarget_text(*retarget_values(item.retarget))}"
+                             + (f" · 무결함 프레임 {before:.0f}% → {good:.0f}%" if before is not None and good is not None
+                                else "")))
             worst = sorted(q.get("segments_deg", {}).items(), key=lambda kv: -kv[1])[:3]
             rows.append(("많이 어긋난 부위", ", ".join(f"{n} {v:g}°" for n, v in worst)))
             if q.get("pinned_joints_pct"):
@@ -2918,6 +3128,11 @@ class MotionScene:
                          f"{n}프레임 고침" + (f" · 디딤 중 발 pitch {pitch}" if pitch else "")
                          + (f" · 골반 낮춤 평균 {drop['mean']:g} / 최대 {drop['max']:g} cm" if drop else
                             f" · 뒤꿈치 뜸 평균 {ff['sole_lift_cm']['mean']:g} / 최대 {ff['sole_lift_cm']['max']:g} cm")))
+        opt = item.info.get("optimize")
+        if opt:  # retargeted with 품질 최적화 (retlens.quality_opt)
+            rows.append(("품질 최적화", f"하지 않음 ({opt['skipped']})" if opt.get("skipped") else
+                         f"켬 · 관절 최대 {opt.get('max_joint_change_deg', 0):g}° · 골반 최대 {opt.get('max_root_move_cm', 0):g} cm "
+                         f"움직임 · {opt.get('seconds', 0):g}초"))
         sc = item.info.get("self_collision")
         if sc:  # retargeted with 자기 관통 보정 (retlens.retarget.separate_self_collisions)
             deep, worst = sc["frames_deeper_than_3cm"], sc["deepest_cm"]
@@ -3008,7 +3223,8 @@ class MotionScene:
                     else f"MuJoCo · {MODE_SHORT.get(shown.info['policy_replay'].get('controller'), '없음')}"
                     if self.is_policy_result(shown)
                     else "기구학")
-            vals = [f((it.metrics if k in RETARGET_ROWS else m).get(k), fmt) for _, k, fmt in METRIC_ROWS]
+            vals = ["" if k is None else f((it.metrics if k in RETARGET_ROWS else m).get(k), fmt)
+                    for _, k, fmt in METRIC_ROWS]
             vals = [mode] + vals[:qc] + [legs, whole] + vals[qc:]
             cols.append((it, vals))
         return names, cols

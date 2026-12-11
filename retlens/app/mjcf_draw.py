@@ -24,6 +24,29 @@ from dataclasses import dataclass
 import numpy as np
 
 
+class Mesh:
+    """Vertices and triangles: all RobotBatch reads from a drawing's meshes (copy, apply_transform, vertices,
+    faces), standing in for trimesh.Trimesh. Importing trimesh pulls in scipy and networkx, a few seconds at
+    start-up, so the robot the window shows first is built without it."""
+
+    __slots__ = ("vertices", "faces")
+
+    def __init__(self, vertices, faces):
+        self.vertices = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
+        self.faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+
+    def copy(self) -> "Mesh":
+        return Mesh(self.vertices.copy(), self.faces.copy())
+
+    def apply_transform(self, T) -> "Mesh":
+        """In place, as trimesh does (a mirroring transform also flips the triangles' winding)."""
+        T = np.asarray(T, dtype=np.float64)
+        self.vertices = self.vertices @ T[:3, :3].T + T[:3, 3]
+        if np.linalg.det(T[:3, :3]) < 0:
+            self.faces = self.faces[:, ::-1].copy()
+        return self
+
+
 @dataclass
 class _Mimic:
     joint: str
@@ -69,9 +92,9 @@ def _translate(p) -> np.ndarray:
 
 
 def _geom_mesh(model, g: int):
-    """The geom as a trimesh in its own frame, or None (planes, height fields)."""
+    """The geom as a Mesh in its own frame, or None (planes, height fields). Mesh geoms come from the model's
+    own vertex tables; only primitives need trimesh (imported then)."""
     import mujoco as mj
-    import trimesh
 
     t = model.geom_type[g]
     s = model.geom_size[g]
@@ -79,20 +102,24 @@ def _geom_mesh(model, g: int):
         m = model.geom_dataid[g]
         v0, nv = model.mesh_vertadr[m], model.mesh_vertnum[m]
         f0, nf = model.mesh_faceadr[m], model.mesh_facenum[m]
-        return trimesh.Trimesh(model.mesh_vert[v0:v0 + nv].copy(), model.mesh_face[f0:f0 + nf].copy(), process=False)
+        return Mesh(model.mesh_vert[v0:v0 + nv].copy(), model.mesh_face[f0:f0 + nf].copy())
+    if t not in (mj.mjtGeom.mjGEOM_BOX, mj.mjtGeom.mjGEOM_SPHERE, mj.mjtGeom.mjGEOM_CAPSULE,
+                 mj.mjtGeom.mjGEOM_CYLINDER, mj.mjtGeom.mjGEOM_ELLIPSOID):
+        return None
+    import trimesh
+
     if t == mj.mjtGeom.mjGEOM_BOX:
-        return trimesh.creation.box(extents=2 * s[:3])
-    if t == mj.mjtGeom.mjGEOM_SPHERE:
-        return trimesh.creation.icosphere(subdivisions=2, radius=float(s[0]))
-    if t == mj.mjtGeom.mjGEOM_CAPSULE:
-        return trimesh.creation.capsule(height=2 * float(s[1]), radius=float(s[0]), count=[12, 12])
-    if t == mj.mjtGeom.mjGEOM_CYLINDER:
-        return trimesh.creation.cylinder(radius=float(s[0]), height=2 * float(s[1]), sections=16)
-    if t == mj.mjtGeom.mjGEOM_ELLIPSOID:
-        m = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
-        m.apply_scale(s[:3])
-        return m
-    return None
+        p = trimesh.creation.box(extents=2 * s[:3])
+    elif t == mj.mjtGeom.mjGEOM_SPHERE:
+        p = trimesh.creation.icosphere(subdivisions=2, radius=float(s[0]))
+    elif t == mj.mjtGeom.mjGEOM_CAPSULE:
+        p = trimesh.creation.capsule(height=2 * float(s[1]), radius=float(s[0]), count=[12, 12])
+    elif t == mj.mjtGeom.mjGEOM_CYLINDER:
+        p = trimesh.creation.cylinder(radius=float(s[0]), height=2 * float(s[1]), sections=16)
+    else:
+        p = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+        p.apply_scale(s[:3])
+    return Mesh(p.vertices, p.faces)
 
 
 class MjcfDrawing:
@@ -166,3 +193,88 @@ class MjcfDrawing:
     def get_transform(self, frame_to: str, frame_from: str) -> np.ndarray:
         """Pose of geometry node `frame_to` in its link `frame_from` (the only use RobotBatch has)."""
         return self._T[frame_to]
+
+
+DRAWING_VERSION = 1  # bump when what a drawing holds (or how it is made) changes: older saved drawings are not used
+
+
+class Drawing:
+    """A robot drawing as plain data: what RobotBatch reads from a yourdfpy URDF or an MjcfDrawing (actuated joint
+    names, base link, joints, meshes with their links and poses). save_drawing / load_drawing keep it in an .npz,
+    so the window draws a robot it has drawn before without yourdfpy and trimesh (seconds at start-up)."""
+
+    def __init__(self, actuated_joint_names, base_link, joint_map, geometry, parents, transforms):
+        self.actuated_joint_names = list(actuated_joint_names)
+        self.base_link = base_link
+        self.joint_map = dict(joint_map)
+        self.scene = _Scene(dict(geometry), dict(parents))
+        self._T = dict(transforms)
+
+    def get_transform(self, frame_to: str, frame_from: str) -> np.ndarray:
+        return self._T[frame_to]
+
+
+def freeze(urdf) -> Drawing:
+    """The Drawing of a yourdfpy URDF (or MjcfDrawing): the same joints, meshes and poses, as plain data."""
+    parents_all = urdf.scene.graph.transforms.parents
+    joints = {}
+    for key, j in urdf.joint_map.items():
+        m = getattr(j, "mimic", None)
+        joints[key] = _Joint(j.name, j.parent, j.child, None if j.origin is None else np.asarray(j.origin, np.float64),
+                             None if j.axis is None else np.asarray(j.axis, np.float64), j.type,
+                             None if m is None else _Mimic(m.joint, m.multiplier, m.offset))
+    geometry, parents, transforms = {}, {}, {}
+    for name, mesh in urdf.scene.geometry.items():
+        link = parents_all.get(name)
+        if link is None:
+            continue
+        geometry[name] = Mesh(mesh.vertices, mesh.faces)
+        parents[name] = link
+        transforms[name] = np.asarray(urdf.get_transform(name, link), np.float64)
+    return Drawing(urdf.actuated_joint_names, urdf.base_link, joints, geometry, parents, transforms)
+
+
+def save_drawing(d: Drawing, path: str, key: str = "") -> None:
+    """d as an .npz (written beside, then moved into place: a half-written file is never read)."""
+    import json
+    import os
+
+    names = list(d.scene.geometry)
+    meta = {"version": DRAWING_VERSION, "key": key, "actuated": d.actuated_joint_names, "base": d.base_link,
+            "joints": [{"key": k, "name": j.name, "parent": j.parent, "child": j.child, "type": j.type,
+                        "origin": None if j.origin is None else np.asarray(j.origin).tolist(),
+                        "axis": None if j.axis is None else np.asarray(j.axis).tolist(),
+                        "mimic": None if j.mimic is None else [j.mimic.joint, j.mimic.multiplier, j.mimic.offset]}
+                       for k, j in d.joint_map.items()],
+            "geoms": [{"name": n, "parent": d.scene.graph.transforms.parents[n]} for n in names]}
+    arrays = {"meta": np.array(json.dumps(meta))}
+    for i, n in enumerate(names):
+        m = d.scene.geometry[n]
+        arrays[f"v{i}"], arrays[f"f{i}"], arrays[f"T{i}"] = m.vertices, m.faces, d._T[n]
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp.npz"
+    np.savez(tmp, **arrays)
+    os.replace(tmp, path)
+
+
+def load_drawing(path: str, key: str = "") -> Drawing | None:
+    """The Drawing save_drawing wrote, or None when it was written by another version or for another key."""
+    import json
+
+    with np.load(path, allow_pickle=False) as z:
+        meta = json.loads(str(z["meta"]))
+        if meta.get("version") != DRAWING_VERSION or meta.get("key") != key:
+            return None
+        joints = {}
+        for j in meta["joints"]:
+            mm = j["mimic"]
+            joints[j["key"]] = _Joint(j["name"], j["parent"], j["child"],
+                                      None if j["origin"] is None else np.asarray(j["origin"], np.float64),
+                                      None if j["axis"] is None else np.asarray(j["axis"], np.float64), j["type"],
+                                      None if mm is None else _Mimic(*mm))
+        geometry, parents, transforms = {}, {}, {}
+        for i, g in enumerate(meta["geoms"]):
+            geometry[g["name"]] = Mesh(z[f"v{i}"], z[f"f{i}"])
+            parents[g["name"]] = g["parent"]
+            transforms[g["name"]] = np.asarray(z[f"T{i}"], np.float64)
+    return Drawing(meta["actuated"], meta["base"], joints, geometry, parents, transforms)

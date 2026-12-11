@@ -12,7 +12,20 @@ taken in the belt's frame where, and only where, a belt runs. Reading files is k
 from __future__ import annotations
 
 import numpy as np
-from scipy.ndimage import median_filter, uniform_filter1d
+
+
+def uniform_filter1d(*a, **k):
+    """scipy.ndimage's, imported when a motion is labelled: not when RetLens starts (scipy takes seconds)."""
+    from scipy.ndimage import uniform_filter1d as f
+
+    return f(*a, **k)
+
+
+def median_filter(*a, **k):
+    from scipy.ndimage import median_filter as f
+
+    return f(*a, **k)
+
 
 FPS = 30.0
 UP = np.array([0.0, 0.0, 1.0])

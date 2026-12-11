@@ -738,7 +738,7 @@ def test_a_labeler_file_labels_with_its_own_function(tmp_path):
     assert picked.name == "물건 집기" and picked.note == "물체 Box" and picked.color is not None
     assert "라벨러 메모" in lab.notes and "모션.yaml" in lab.notes
     assert any("없는 라벨" in n for n in lab.notes) and any("1개는 뺐습니다" in n for n in lab.notes)
-    mod = sys.modules[next(k for k in sys.modules if k.startswith("retlens_labeler_"))]
+    mod = next(m for k, m in list(sys.modules.items()) if k.startswith("retlens_labeler_") and hasattr(m, "CALLS"))
     ctx = mod.CALLS[-1]
     assert ctx["duration"] == 3.5 and ctx["fps"] == segment.FPS and ctx["tracks"]["왼손"] == ["휴지", "작업"]
     assert ctx["version"] == __import__("retlens").__version__

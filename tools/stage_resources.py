@@ -11,7 +11,8 @@ _MEIPASS). To try an installed layout from the repository without packaging:
     python tools\\editor.py
 
 Contents:
-    configs/            physics.yaml, qc.yaml, label_rules_example.yaml (자동 라벨 예시 규칙)
+    configs/            physics.yaml, qc.yaml, label_rules_example.yaml (자동 라벨 예시 규칙),
+                        motion_labeler/ (기본 자동 라벨: rule file, its entry file, phase model, contact thresholds)
     assets/unitree_g1/  G1 URDF (display), MJCF (retargeting), meshes, LICENSE (BSD-3, Unitree)
     assets/gmt_g1/      g1.xml: GMT's 23-DoF G1 MuJoCo model on those meshes (physics mode "없음 (MuJoCo)"),
                         when GMT is installed (scripts\\install_gmt.ps1); its tracking policy is not staged
@@ -99,6 +100,8 @@ def stage(out: str, samples: bool = False, assets_from: str | None = None, gmt_f
     done: list[str] = []
     for name in ("physics.yaml", "qc.yaml", "label_rules_example.yaml"):
         _copy(os.path.join(ROOT, "configs", name), os.path.join(out, "configs", name), done)
+    _copy_tree(os.path.join(ROOT, "configs", "motion_labeler"), os.path.join(out, "configs", "motion_labeler"), done,
+               keep=lambda f: not f.endswith(".pyc"))
     src = os.path.join(assets_from or os.path.join(os.path.dirname(ROOT), "GMR", "assets"), ROBOT)
     missing = [f for f in ROBOT_FILES if not os.path.isfile(os.path.join(src, f))]
     if missing or not os.path.isdir(os.path.join(src, "meshes")):
@@ -147,6 +150,8 @@ def check(out: str) -> list[str]:
     try:
         need = [paths.robot_urdf(), os.path.join(paths.robot_assets_dir(), ROBOT, "g1_mocap_29dof.xml"),
                 paths.resource("configs", "physics.yaml"), paths.resource("configs", "qc.yaml"),
+                paths.resource("configs", "motion_labeler", "motion_labeler.yaml"),
+                paths.resource("configs", "motion_labeler", "phase_emission.npz"),
                 paths.isaac_replay_script(), os.path.join(paths.isaac_root(), "retlens", "gmr", "motion_retarget.py")]
     finally:
         for k, v in old.items():

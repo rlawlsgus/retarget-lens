@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import analysis, objects, paths, problems
+from . import analysis, data_quality, objects, paths, problems
 from .io import load_motion, npz_keys
 from .io.bvh import load_bvh
 from .io.fbx import load_fbx
@@ -198,7 +198,7 @@ def human_format(path: str) -> str | None:
 
 
 def cache_path(path: str, robot: str, smooth: float, fps: float, swing_clearance: float = 0.0,
-               foot_flat: bool = False, self_collision: bool = False) -> str:
+               foot_flat: bool = False, self_collision: bool = False, optimize: bool = False) -> str:
     """Where the retarget of `path` to `robot` (registry key or model path) with these settings
     is cached: keyed by the robot model's digest too, so an edited model retargets again."""
     from .robot_profile import load
@@ -212,6 +212,14 @@ def cache_path(path: str, robot: str, smooth: float, fps: float, swing_clearance
         key.append(["foot_flat", True])
     if self_collision:
         key.append(["self_collision", True])
+    if optimize:
+        from .quality_opt import VERSION as OPT
+
+        key.append(["optimize", OPT])
+    if swing_clearance or foot_flat or self_collision or optimize:  # corrections that now do otherwise: made again
+        from .retarget import CORRECTIONS_VERSION
+
+        key.append(["corrections", CORRECTIONS_VERSION])
     if prof.has_fingers():  # its fingers follow the person's (retlens.fingers): only robots with jointed fingers
         from .fingers import VERSION as FINGERS
 
@@ -224,11 +232,12 @@ def cache_path(path: str, robot: str, smooth: float, fps: float, swing_clearance
 
 def load_item(path: str, robot: str = "unitree_g1", smooth: float = 6.0, fps: float = 30.0,
               csv_fps: float = 30.0, smpl_model_dir: str | None = None, swing_clearance: float = 0.0,
-              foot_flat: bool = False, self_collision: bool = False, log=print) -> Item:
+              foot_flat: bool = False, self_collision: bool = False, log=print, optimize: bool = False) -> Item:
     """Robot motion as is, or human motion retargeted (cached) plus its skeleton.
     foot_flat stands feet that stand still flat on the floor (legs and pelvis height), swing_clearance
-    (m) > 0 lifts skimming swing feet and self_collision pushes apart robot parts that go through
-    each other, after retargeting (retlens.retarget.retarget_file)."""
+    (m) > 0 lifts skimming swing feet, optimize (품질 최적화) moves every frame a little towards the 데이터 품질
+    criteria and self_collision pushes apart robot parts that go through each other, after retargeting
+    (retlens.retarget.retarget_file)."""
     log = log or (lambda *_: None)
     path = os.path.abspath(path)
     name = os.path.splitext(os.path.basename(path))[0]
@@ -236,7 +245,7 @@ def load_item(path: str, robot: str = "unitree_g1", smooth: float = 6.0, fps: fl
     if path.lower().endswith(MARKER_EXT):
         return _load_marker_item(path, log=log, robot=robot, smooth=smooth, fps=fps, csv_fps=csv_fps,
                                  smpl_model_dir=smpl_model_dir, swing_clearance=swing_clearance, foot_flat=foot_flat,
-                                 self_collision=self_collision)
+                                 self_collision=self_collision, optimize=optimize)
     fmt = human_format(path)
     if fmt is None:
         m = load_motion(path, fps=csv_fps)
@@ -253,25 +262,48 @@ def load_item(path: str, robot: str = "unitree_g1", smooth: float = 6.0, fps: fl
             kind = f"MuJoCo 재생 · {info.get('controller_label') or info['policy_replay'].get('controller', '')}"
         return Item(label=f"{folder}/{name}", source=path, kind=kind, robot=m, info=info)
 
-    from .retarget import retarget_file
+    def cached_retarget(ff: bool, sw: float, scol: bool, opt: bool = False):
+        c = cache_path(path, robot, smooth, fps, sw, ff, scol, opt)
+        if os.path.isfile(c) and os.path.isfile(c[:-4] + ".json"):
+            with open(c[:-4] + ".json", encoding="utf-8") as f:
+                return c, load_motion(c), json.load(f)
+        return c, None, None
 
-    cached = cache_path(path, robot, smooth, fps, swing_clearance, foot_flat, self_collision)
-    if os.path.isfile(cached) and os.path.isfile(cached[:-4] + ".json"):
-        m = load_motion(cached)
-        with open(cached[:-4] + ".json", encoding="utf-8") as f:
-            info = json.load(f)
+    def save(c: str, m, info: dict):
+        os.makedirs(CACHE, exist_ok=True)
+        m.save_npz(c)
+        with open(c[:-4] + ".json", "w", encoding="utf-8") as f:
+            json.dump(info, f, indent=1, ensure_ascii=False, default=float)
+        return load_motion(c)
+
+    from .retarget import apply_corrections, retarget_file
+
+    corrected = bool(swing_clearance or foot_flat or self_collision or optimize)
+    cached, m, info = cached_retarget(foot_flat, swing_clearance, self_collision, optimize)
+    human = None
+    if m is not None:
         log(f"{name}: retarget from cache {paths.rel(cached)}")
+    elif corrected:  # the corrections on the retarget without them (cached, or made and cached now): no second IK,
+        base, bm, binfo = cached_retarget(False, 0.0, False)  # so trying other corrections takes seconds
+        if bm is None:
+            log(f"{name}: retargeting ({fmt}) ...")
+            bm, binfo = retarget_file(path, robot=robot, fmt=fmt, fps=fps, smooth_hz=smooth, smpl_model_dir=smpl_model_dir,
+                                      log=None)
+            bm = save(base, bm, binfo)
+        human = load_skeleton(path, fmt, smpl_model_dir)
+        m, corr, _ = apply_corrections(bm, robot, foot_flat, swing_clearance, self_collision, human=human,
+                                       optimize=optimize)
+        info = {**binfo, **corr, "corrected_from": os.path.basename(base)}  # its IK residual: before the corrections
+        m = save(cached, m, info)
+        log(f"{name}: corrections on the cached retarget {paths.rel(base)}")
     else:
         log(f"{name}: retargeting ({fmt}) ...")
         m, info = retarget_file(path, robot=robot, fmt=fmt, fps=fps, smooth_hz=smooth, foot_flat=foot_flat,
                                 swing_clearance=swing_clearance, self_collision=self_collision,
-                                smpl_model_dir=smpl_model_dir, log=None)
-        os.makedirs(CACHE, exist_ok=True)
-        m.save_npz(cached)
-        with open(cached[:-4] + ".json", "w", encoding="utf-8") as f:
-            json.dump(info, f, indent=1, ensure_ascii=False, default=float)
-        m = load_motion(cached)
-    human = load_skeleton(path, fmt, smpl_model_dir)
+                                smpl_model_dir=smpl_model_dir, log=None, optimize=optimize)
+        m = save(cached, m, info)
+    if human is None:
+        human = load_skeleton(path, fmt, smpl_model_dir)
     for w in human.meta.get("warnings") or []:  # e.g. a second person's skeleton in the FBX, not read (retlens.io.fbx)
         log(f"{name}: {w}")
     for e in human.meta.get("props") or []:  # the take's prop files (retlens.props): say why one is not drawn
@@ -285,12 +317,15 @@ def load_item(path: str, robot: str = "unitree_g1", smooth: float = 6.0, fps: fl
         smooth_txt += ", foot-flat"
     if swing_clearance:
         smooth_txt += f", swing >= {100 * swing_clearance:g} cm"
+    if optimize:
+        smooth_txt += ", optimized"
     if self_collision:
         smooth_txt += ", self-collision"
     return Item(label=f"{folder}/{name}", source=path, kind=f"{label_fmt} -> GMR{smooth_txt}", robot=m,
                 human=human, info=info, retarget={"smooth_hz": smooth, "foot_flat": bool(foot_flat),
                                                   "swing_clearance_cm": round(100 * swing_clearance, 3),
-                                                  "self_collision": bool(self_collision)})
+                                                  "self_collision": bool(self_collision),
+                                                  "optimize": bool(optimize)})
 
 
 def load_skeleton(path: str, fmt: str | None = None, smpl_model_dir: str | None = None,
@@ -408,7 +443,16 @@ def compute_metrics(item: Item, fk: analysis.FootKinematics | None, limits) -> N
     if fk is not None and human is not None and item.retarget:  # retargeted here: how well (retarget_quality)
         q = _retarget_quality(item, fk, out, human)
         flags.update(q.pop("_frames", {}))
+        per_frame = q.pop("_per_frame", {})
         out.update(q)
+        if per_frame and "_sole" in fm:  # 데이터 품질: 무결함 프레임 by the papers' criteria (retlens.data_quality)
+            dq, dq_frames = data_quality.measure(
+                m, fm["_sole"], fm["_sole_speed"], per_frame.get("human_contact"), per_frame.get("human_foot_speed"),
+                per_frame.get("pose_err_deg"), flags.get("self_collision"), limits or {},
+                skip=set(fk.profile.finger_joints()))
+            out.update(dq)
+            # the timeline marks the criteria's frames (retlens.problems)
+            flags.update({problems.FROM_QUALITY[k]: f for k, f in dq_frames.items()})
         if human.objects:  # props captured with the person: does the robot's hand meet them (retlens.objects)
             try:
                 out.update(objects.hand_object_metrics(human, m, fk))
@@ -465,10 +509,11 @@ def _retarget_quality(item: Item, fk: analysis.FootKinematics, metrics: dict,
         return {}
     s, lost = rq.score({**metrics, **q})
     frames = q.pop("_frames", {})
+    per_frame = q.pop("_per_frame", {})
     details = {k[1:]: v for k, v in q.items() if k.startswith("_")}
     return {**{k: v for k, v in q.items() if not k.startswith("_")}, "retarget_score": round(s, 1),
             "retarget_grade": f"{s:.0f} ({rq.grade(s)})", "_quality": {**details, "score_lost": dict(lost)},
-            "_frames": frames}
+            "_frames": frames, "_per_frame": per_frame}
 
 
 def _issue_ko(text: str) -> str:

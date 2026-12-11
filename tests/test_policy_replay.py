@@ -127,6 +127,55 @@ def test_gmt_balances_where_open_loop_pd_falls(tmp_path):
     assert summary.endswith("summary.md") and "| 넘어짐 원인 |" in text
 
 
+def test_sim_file_carries_the_signals(tmp_path):
+    """The simulated motion file (save_result) carries per tick what the robot measured and did (SIGNAL_KEYS):
+    standing, the floor carries the body weight on the feet and the accelerometer reads +g along the IMU's up;
+    torques stay inside the limits; the noisy IMU differs from the clean one by the configured noise, the same
+    every time; motion readers ignore the extra arrays."""
+    files = _gmt()
+    from retlens.io import load_motion
+
+    n, fps = 60, 30.0  # standing in the default pose, then a short squat
+    still = pr.Reference(np.tile([0.0, 0.0, 0.793], (n, 1)), np.tile([0.0, 0.0, 0.0, 1.0], (n, 1)),
+                         np.tile(pr.GMT_DEFAULT, (n, 1)), fps)
+    joints = [*pr.GMT_DOFS[:19], "left_wrist_roll_joint", *pr.GMT_DOFS[19:]]  # a joint the G1 model fixes
+    for c in ("gmt", "harness"):
+        sim = pr.G1Sim(files["model"], c, policy_path=files["policy"])
+        res = pr.run(sim, still, hold_s=0.4)
+        s = res.signals
+        n_t = len(res.times)
+        assert s["joint_vel"].shape == s["joint_torque"].shape == (n_t, len(pr.GMT_DOFS))
+        assert s["foot_force"].shape == (n_t, 2, 3) and s["imu_site"] == "imu_in_pelvis"
+        settled = slice(n_t // 2, None)
+        assert np.allclose(s["foot_force"][settled, :, 2].sum(1), sim.weight, rtol=0.05)  # all of it on the feet
+        assert s["foot_contact"][settled].all()
+        assert np.allclose(s["imu_acc"][settled].mean(0), [0.0, 0.0, 9.81], atol=0.3)  # specific force: +g up
+        assert np.abs(s["imu_gyro"][settled]).max() < 0.05 and np.abs(s["joint_vel"][settled]).max() < 0.1
+        assert np.all(np.abs(s["joint_torque"]) <= sim.tau_lim + 1e-6)
+        assert not s["restart"].any() and s["in_clip"].sum() < n_t  # the hold after the clip
+        if c == "harness":
+            assert np.linalg.norm(s["assist_force"][settled], axis=1).max() < 0.05 * sim.weight
+        else:
+            assert not s["assist_force"].any()
+        out = str(tmp_path / f"still_{c}_sim.npz")
+        pr.save_result(res, out, joints, {})
+        with np.load(out) as d:
+            assert d["joint_vel"].shape == (n_t, len(joints)) and not d["joint_simulated"][19]
+            assert d["joint_torque_limit"][19] == 1000.0 and not d["joint_vel"][:, 19].any()
+            std = d["imu_noise_std"]
+            assert np.isclose(np.std(d["imu_gyro_noisy"] - d["imu_gyro"]), std[1], rtol=0.2)
+            assert np.isclose(np.std(d["imu_acc_noisy"] - d["imu_acc"]), std[2], rtol=0.2)
+            turn = 2 * np.arccos(np.clip(np.abs(np.sum(d["imu_quat_wxyz_noisy"] * d["imu_quat_wxyz"], 1)), 0, 1))
+            assert 0 < np.median(turn) < 5 * std[0]
+            first = d["imu_gyro_noisy"].copy()
+        pr.save_result(res, out, joints, {})
+        with np.load(out) as d:
+            assert np.array_equal(d["imu_gyro_noisy"], first)  # the same file, the same noise
+        assert load_motion(out).num_frames == n_t  # a motion reader ignores the signals
+        with open(out[:-4] + ".json", encoding="utf-8") as f:
+            assert "imu_acc_noisy" in json.load(f)["signals"]["keys"]
+
+
 def test_every_fall_gets_its_first_cause(monkeypatch):
     """The diagnosis lines up with the falls and their rules (in the clip and in the hold), the recording
     changes nothing else, and a diagnosis that fails leaves the run and its rules as they were."""

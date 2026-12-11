@@ -32,13 +32,14 @@ def _cli(*args, tmp_path):
 
 def test_cli_info_and_errors(tmp_path):
     code, out = _cli("info", tmp_path=tmp_path)
-    assert code == 0 and out["app"] == "RetLens" and {c["key"] for c in out["checks"]} >= {"robot", "isaac", "blender"}
+    keys = {c["key"] for c in out["checks"]}
+    assert code == 0 and out["app"] == "RetLens" and keys >= {"robot", "blender", "video"} and "isaac" not in keys
     code, out = _cli("inspect", str(tmp_path / "missing.bvh"), tmp_path=tmp_path)
     assert code == 1 and "error" in out  # JSON even when it fails
     code, out = _cli("api", tmp_path=tmp_path)
     assert code == 1 and "not running" in out["error"]
     code, out = _cli("setup", "--offline", tmp_path=tmp_path)  # 설치 도우미's check: one status per component
-    assert code == 0 and [c["key"] for c in out["components"]] == ["blender", "gmt", "isaac", "smpl"]
+    assert code == 0 and [c["key"] for c in out["components"]] == ["blender", "gmt", "smpl"]  # Isaac: 개발용
     assert all(c["action"] in ("none", "configure", "install", "manual", "blocked") for c in out["components"])
 
 
@@ -308,7 +309,7 @@ def test_skill_covers_every_metric():
     text = open(SKILL, encoding="utf-8").read()
     assert text.startswith("---\nname: retlens\ndescription: ")  # Claude Code skill front matter
     for label, key, _ in METRIC_ROWS:
-        if key != "qc":
+        if key not in ("qc", None):  # None: a section's title row
             assert f"`{key}`" in text, key
         assert label in text, label
     for cmd in ("info", "library", "inspect", "metrics", "compare", "align", "retarget", "c3d-qc", "physics", "video",

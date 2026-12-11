@@ -1,0 +1,118 @@
+{
+ "params": {
+  "min_s": 0.5,
+  "max_s": 10.0,
+  "seg_cost": 20.0,
+  "scale": 1.0,
+  "l2": 10.0,
+  "refine": false
+ },
+ "chosen_by": "조정용 분할 안 참가자 3겹 교차검증의 단계 F1@50 최대",
+ "datasets": [
+  "AnDy",
+  "SSSA_MMH"
+ ],
+ "n_clips": 223,
+ "participants": [
+  "AnDy:Participant_2193",
+  "AnDy:Participant_5124",
+  "AnDy:Participant_5521",
+  "AnDy:Participant_5535",
+  "AnDy:Participant_9266",
+  "SSSA_MMH:Subj_02",
+  "SSSA_MMH:Subj_10",
+  "SSSA_MMH:Subj_11",
+  "SSSA_MMH:Subj_14"
+ ],
+ "cv": [
+  {
+   "l2": 1.0,
+   "min_s": 0.5,
+   "seg_cost": 5.0,
+   "F1@50": 0.7127,
+   "by_dataset": {
+    "AnDy": 0.7359,
+    "SSSA_MMH": 0.6813
+   },
+   "frame_acc": 0.7795
+  },
+  {
+   "l2": 1.0,
+   "min_s": 0.5,
+   "seg_cost": 10.0,
+   "F1@50": 0.7263,
+   "by_dataset": {
+    "AnDy": 0.752,
+    "SSSA_MMH": 0.6916
+   },
+   "frame_acc": 0.7795
+  },
+  {
+   "l2": 1.0,
+   "min_s": 0.5,
+   "seg_cost": 20.0,
+   "F1@50": 0.7273,
+   "by_dataset": {
+    "AnDy": 0.7502,
+    "SSSA_MMH": 0.6962
+   },
+   "frame_acc": 0.7795
+  },
+  {
+   "l2": 10.0,
+   "min_s": 0.5,
+   "seg_cost": 5.0,
+   "F1@50": 0.7368,
+   "by_dataset": {
+    "AnDy": 0.7473,
+    "SSSA_MMH": 0.7227
+   },
+   "frame_acc": 0.8022
+  },
+  {
+   "l2": 10.0,
+   "min_s": 0.5,
+   "seg_cost": 10.0,
+   "F1@50": 0.7467,
+   "by_dataset": {
+    "AnDy": 0.7543,
+    "SSSA_MMH": 0.7365
+   },
+   "frame_acc": 0.8022
+  },
+  {
+   "l2": 10.0,
+   "min_s": 0.5,
+   "seg_cost": 20.0,
+   "F1@50": 0.7519,
+   "by_dataset": {
+    "AnDy": 0.7618,
+    "SSSA_MMH": 0.7387
+   },
+   "frame_acc": 0.8022
+  }
+ ],
+ "best_cv": {
+  "l2": 10.0,
+  "min_s": 0.5,
+  "seg_cost": 20.0,
+  "F1@50": 0.7519,
+  "by_dataset": {
+   "AnDy": 0.7618,
+   "SSSA_MMH": 0.7387
+  },
+  "frame_acc": 0.8022
+ },
+ "refined_cv": {
+  "l2": 10.0,
+  "min_s": 0.5,
+  "seg_cost": 20.0,
+  "refine": true,
+  "F1@50": 0.4415,
+  "by_dataset": {
+   "AnDy": 0.4987,
+   "SSSA_MMH": 0.3711
+  }
+ },
+ "events": "물체 사건 시각은 phases.object_event_times로 따로 추정"
+}

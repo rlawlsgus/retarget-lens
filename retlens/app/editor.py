@@ -44,17 +44,20 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
                                QSpinBox,
                                QSplitter,
-                               QStyle, QStyledItemDelegate, QTableView, QTableWidget, QTableWidgetItem, QToolBar, QToolButton, QToolTip, QTreeWidget,
+                               QStyle, QStyledItemDelegate, QTableView, QTableWidget, QTableWidgetItem, QTabWidget, QToolBar,
+                               QToolButton, QToolTip, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .. import autolabel, batch, cmu_labels, dataset, motion_labels, problems
+from .. import data_quality as dq
 from . import export_dialogs, update_ui
 from . import session as work
 from .. import paths as app_paths  # "paths" is a common local name here
 from .. import settings
 from ..compare import MOTION_EXT, Item, library_files
-from .scene import (BALANCE, GRAPH_FIXED, METRIC_DESC, METRIC_HELP, METRIC_HELP_FOOTER, PROBLEM_NAMES, RETARGET_NOTE,
-                    RETARGET_TIPS, SWING_CLEARANCE_CM, MotionScene, rel, retarget_text)
+from .scene import (BALANCE, GRAPH_FIXED, METRIC_DESC, METRIC_HELP, METRIC_HELP_FOOTER, METRIC_SECTIONS, PROBLEM_NAMES,
+                    RETARGET_NOTE, RETARGET_TIPS, SWING_CLEARANCE_CM, MotionScene, rel, retarget_text,
+                    retarget_values)
 
 APP_NAME = "RetLens"  # Retarget Lens
 APP_TAGLINE = "Retarget Lens · 모캡 리타게팅 검증 편집기"
@@ -392,19 +395,19 @@ QC_SORT = {"PASS": 0, "WARN": 1, "FAIL": 2}
 
 
 def score_text(it: Item) -> str:
-    """'78 WARN': the retargeting score and QC of a motion (QC alone for a robot motion)."""
+    """'61% WARN': a motion's 무결함 프레임 (retlens.data_quality) and QC (QC alone for a robot motion)."""
     m = it.metrics
-    score = m.get("retarget_score")
+    good = m.get("good_frames_pct")
     qc = str(m.get("qc") or "")
-    return f"{score:.0f} {qc}".strip() if isinstance(score, (int, float)) else qc
+    return f"{good:.0f}% {qc}".strip() if isinstance(good, (int, float)) else qc
 
 
 class HierarchyPanel(QTreeWidget):
     def __init__(self, win: "EditorWindow"):
         super().__init__()
         self.win = win
-        self.setHeaderLabels(["이름", "점수", "물리"])
-        self.headerItem().setToolTip(1, "리타게팅 점수(0–100)와 QC. 마우스를 올리면 감점 이유가 나옵니다")
+        self.setHeaderLabels(["이름", "무결함 프레임", "물리"])
+        self.headerItem().setToolTip(1, dq.definition_ko() + "\n\n옆은 QC. 모션에 마우스를 올리면 많은 결함이 나옵니다")
         self.setRootIsDecorated(False)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)  # Ctrl / Shift+click: several motions
         self.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -452,7 +455,8 @@ class HierarchyPanel(QTreeWidget):
                 row.setForeground(1, QBrush(QC_COLORS.get(it.metrics.get("qc"), self.palette().color(QPalette.Text))))
                 facts = dict(sc.item_facts(it))
                 notes = it.metrics.get("qc_notes")
-                row.setToolTip(1, "\n".join(x for x in (facts.get("리타게팅 점수"), f"QC: {notes}" if notes else "") if x))
+                row.setToolTip(1, "\n".join(x for x in (f"무결함 프레임 {facts['무결함 프레임']}" if "무결함 프레임" in facts
+                                                         else None, f"QC: {notes}" if notes else "") if x))
             has_phys = sc.physics_on or bool(it.handles.get("phys")) or sc.is_sim_result(it)
             phys_any |= has_phys
             text = sc.job_text(it) if has_phys else ""
@@ -502,7 +506,7 @@ class HierarchyPanel(QTreeWidget):
 class InspectorPanel(QScrollArea):
     """The selected motion: a summary (what it is, its score, QC and problems), then sections that fold (세부 정보,
     보정, 지표; open or closed as last left), 라벨, and 물리 / 동영상 only when there is something to say."""
-    SUMMARY = ("종류", "파일", "길이", "QC", "리타게팅 점수", "다시 리타게팅", "물체", "손–물체", "C3D 마커",
+    SUMMARY = ("종류", "파일", "길이", "무결함 프레임", "QC", "다시 리타게팅", "물체", "손–물체", "C3D 마커",
                "마커 QC", "파일 주의", "주의")  # item_facts rows
     WARN_ROWS = ("파일 주의", "주의")  # shown in the warning colour
 
@@ -628,21 +632,21 @@ class InspectorPanel(QScrollArea):
         if item.retarget:  # 이 모션의 보정: retarget this one again, or find the corrections that score best
             r = item.retarget
             swing_cm = r.get("swing_clearance_cm") or SWING_CLEARANCE_CM
-            now = (bool(r.get("foot_flat")), r.get("swing_clearance_cm", 0) > 0, bool(r.get("self_collision")))
+            now = (bool(r.get("foot_flat")), r.get("swing_clearance_cm", 0) > 0, bool(r.get("optimize")),
+                   bool(r.get("self_collision")))
             rec = QPushButton("추천 보정 찾기")
-            rec.setToolTip("보정 조합 8가지로 이 모션을 리타게팅해 리타게팅 점수가 가장 높은 조합을 보여 주고, 고르면 "
-                           "그 보정으로 바꿉니다. 처음에는 리타게팅 8번이라 몇 분 걸리고, 다음부터는 바로 나옵니다")
+            rec.setToolTip("보정 조합 12가지로 이 모션을 리타게팅해, 무결함 프레임(논문 기준의 문제가 없는 프레임)이 가장 "
+                           "많아지는 보정을 찾습니다. 스윙 발 높이도 이 모션에 맞게 고릅니다. 결과는 비교 탭의 '보정 효과'에 "
+                           "나오고, 거기서 그 보정으로 바꿉니다. 십여 초 걸립니다")
             rec.clicked.connect(lambda: self.win.recommend_retarget(item))
-            if item.metrics.get("retarget_score") is None:  # nothing to rank by: 8 retargets for nothing
-                rec.setEnabled(False)
-                rec.setToolTip("리타게팅 점수를 잴 수 없는 모션이라 추천할 수 없습니다")
-            text = retarget_text(now[0], r.get("swing_clearance_cm", 0.0), now[2])
+            text = retarget_text(*retarget_values(r))
             fold = self._fold(f"보정: {'없음' if text == '보정 없음' else text}", "retarget", rec,
                               "이 모션만 다른 보정으로 다시 리타게팅합니다. 새로 여는 모션의 보정은 리타게팅 메뉴에서 정합니다")
             boxes = []
             for label, on, tip in (("디딤발 평평", now[0], RETARGET_TIPS["foot_flat"]),
                                    (f"스윙 발 보정 ({swing_cm:g} cm)", now[1], RETARGET_TIPS["swing"]),
-                                   ("자기 관통 보정", now[2], RETARGET_TIPS["self_collision"])):
+                                   ("품질 최적화", now[2], RETARGET_TIPS["optimize"]),
+                                   ("자기 관통 보정", now[3], RETARGET_TIPS["self_collision"])):
                 b = QCheckBox(label)
                 b.setToolTip(tip)
                 b.setChecked(on)
@@ -656,7 +660,7 @@ class InspectorPanel(QScrollArea):
                 b.toggled.connect(lambda _on: again.setEnabled(tuple(x.isChecked() for x in boxes) != now))
             again.clicked.connect(lambda: self.win.retarget_item(item, boxes[0].isChecked(),
                                                                  swing_cm if boxes[1].isChecked() else 0.0,
-                                                                 boxes[2].isChecked()))
+                                                                 boxes[3].isChecked(), boxes[2].isChecked()))
             fold.body_layout.addWidget(again)
             lay.addWidget(fold)
 
@@ -2367,8 +2371,9 @@ class AnalysisPanel(QWidget):
                 self.table.setItem(r, c, cell)
         for r, n in enumerate(names):  # rows that say nothing here: no motion has the value, all kinematic, no reference
             vals = {str(v[r]) for _it, v in cols}
-            self.table.setRowHidden(r, vals <= {"-", ""} or (n == "재생 방식" and vals == {"기구학"})
-                                    or ("RMSE" in n and len(cols) < 2))
+            self.table.setRowHidden(r, n not in METRIC_SECTIONS and (
+                vals <= {"-", ""} or (n == "재생 방식" and vals == {"기구학"}) or ("RMSE" in n and len(cols) < 2)))
+        style_metric_sections(self.table, names, len(cols))
         self.table.resizeColumnsToContents()
 
     # ---------------------------------------------------------------- chart
@@ -2656,6 +2661,770 @@ class ComparePanel(QWidget):
             self.now.setText(text)
 
 
+CORRECTION_HELP = [
+    ("오른쪽 표", "★ 추천. (지금) 모션이 지금 쓰는 보정. (제외) 손이 물체에서 멀어져 추천하지 않는 보정."),
+    ("무결함 프레임 ↑", "아래 여섯 결함이 하나도 없는 프레임의 비율. 논문(PHUMA, GMR 등)의 기준. 분석 탭의 '데이터 품질'과 "
+                    "같은 값."),
+    *[(f"　{ko}", f"{fails}.") for _, ko, fails, _ in dq.CRITERIA],
+    ("보조 힘 ↓", "참고용. 물리 시뮬레이션에서 골반을 받쳐 준 힘(체중 대비)과 넘어진 횟수. 학습한 로봇이 해낼지는 알려 "
+               "주지 않아 추천에는 안 씀. 보정 없음과 추천만 잼. 넘어짐이 늘면 빨강, 줄면 초록."),
+    ("추천", "무결함 프레임이 가장 많은 보정. 1%p 안이면 보정 수가 적은 것."),
+    ("스윙 발", "높이 0.5, 1, 2, 3, 4 cm를 다 재서 가장 좋은 높이를 씀. 보정 칸에 마우스를 올리면 높이별 값."),
+    ("품질 최적화", "모션 전체를 한 번에 고치는 보정. 모든 프레임에서 로봇 관절 각도와 골반 위치, 방향을 조금씩 바꿈."),
+    ("　맞추는 것", "팔다리와 몸통이 사람과 같은 쪽을 가리킴. 관절이 움직일 수 있는 범위 안에 있음. 사람이 딛고 선 발은 "
+               "바닥에 붙고 미끄러지지 않음. 발이 바닥 아래로 들어가지 않음."),
+    ("　지키는 것", "원래 리타게팅 결과에서 많이 벗어나지 않음. 프레임 사이가 떨리지 않음."),
+    ("　방법", "위 항목마다 어긋난 만큼 점수를 매기고, 점수를 모두 더한 값이 가장 작아지도록 150번 고쳐 나감. 연구 논문 "
+             "PHUMA의 PhySINK와 같은 방식. 모션 하나에 몇 초."),
+    ("　안 하는 것", "몸 겹침은 고치지 않음(자기 관통 보정을 같이 켬). 로봇 관절이 사람만큼 돌지 않아 생긴 자세 어긋남은 "
+                "남음."),
+]
+
+
+def correction_help_html() -> str:
+    rows = "".join(f"<tr><td style='padding-right:12px' nowrap><b>{escape(n)}</b></td><td>{escape(d)}</td></tr>"
+                   for n, d in CORRECTION_HELP)
+    return f"<table width='560' cellspacing='0' cellpadding='3'>{rows}</table>"
+
+
+GREEN, RED, GREY = QColor(90, 190, 110), QColor(230, 90, 80), QColor(140, 140, 140)
+
+
+def _cell(text, right=False, color=None, tip=None, bold=False, icon=None) -> QTableWidgetItem:
+    it = QTableWidgetItem(text) if icon is None else QTableWidgetItem(icon, text)
+    if right:
+        it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    if color is not None:
+        it.setForeground(QBrush(color))
+    if tip:
+        it.setToolTip(tip)
+    if bold:
+        f = it.font()
+        f.setBold(True)
+        it.setFont(f)
+    return it
+
+
+def _restretch(t: QTableWidget) -> None:
+    """After resizeColumnsToContents: the last column filled to the edge again (Qt only does it on the next resize)."""
+    h = t.horizontalHeader()
+    h.setStretchLastSection(False)
+    h.setStretchLastSection(True)
+
+
+def _table(heads: list[tuple[str, str]]) -> QTableWidget:
+    t = QTableWidget(0, len(heads))
+    t.verticalHeader().setVisible(False)
+    t.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    t.setSelectionBehavior(QAbstractItemView.SelectRows)
+    t.setSelectionMode(QAbstractItemView.SingleSelection)
+    t.horizontalHeader().setStretchLastSection(True)
+    t.setWordWrap(False)  # one line a row: the whole list is in the cell's tooltip
+    t.verticalHeader().setDefaultSectionSize(t.fontMetrics().height() + 8)  # compact rows: the 3D view keeps its room
+    t.verticalHeader().setMinimumSectionSize(t.fontMetrics().height() + 4)
+    return t
+
+
+class CorrectionPanel(QWidget):
+    """보정 효과 and 추천 보정 (retlens.correction_effect), a motion a row: each measured motion's 추천 보정, its
+    무결함 프레임 (retlens.data_quality) without → with it and what is left. The motion chosen there opens beside it,
+    a setting a row (★ 추천, (지금): what the motion is made with now), with the 보조 힘 of 보정 없음 and 추천 (for
+    reference only, the tab's bottom line says so). Headers say which way is better (↑ / ↓). Measuring runs in the
+    background (MotionScene.correction_effect); the results add up per motion (measured again: replaced) while the
+    motion is open. 겹쳐 보기 opens a setting next to its motion with the overlay comparison on; 이 보정으로 바꾸기 /
+    모두 추천으로 바꾸기 retarget the motions again (EditorWindow.retarget_item)."""
+
+    ALL = "__all__"
+    PHYSICS_TIP = ("보정 없음과 추천 보정을 MuJoCo에서 보조 힘으로 재생해, 로봇이 바깥 도움(골반을 잡아 주는 힘)을 얼마나 "
+                   "받아야 하는지 함께 봅니다. 동작 종류에 따라 값이 달라 추천에는 쓰지 않습니다(모션 하나에 몇 초 더)")
+    MOTION_HEADS = [("모션", ""),
+                    ("추천 보정", "무결함 프레임이 가장 많아지는 보정. ✓ 모션에 이미 적용됨"),
+                    ("무결함 프레임 ↑", "보정 없음 → 추천 보정\n\n" + dq.definition_ko()),
+                    ("남은 문제 ↓", "추천 보정 뒤에도 남은 문제와 그 프레임 비율")]
+    SETTING_HEADS = [("보정", "★ 추천. (지금) 모션이 지금 쓰는 보정. (제외) 손이 물체에서 멀어져 추천하지 않음"),
+                     ("무결함 프레임 ↑", "괄호는 보정 없음과의 차이(%p)\n\n" + dq.definition_ko()),
+                     ("보조 힘 ↓", "참고용. 보정 없음과 추천만 잼"),
+                     ("고친 문제", "보정 없음보다 줄어든 문제"),
+                     ("생긴 문제", "보정 없음보다 늘어난 문제. 자세 어긋남이 늘면 동작을 바꾼 것")]
+    PHYS_NOTE = ("보조 힘은 참고용입니다. 시뮬레이션에서 골반을 받쳐 준 힘일 뿐, 학습한 로봇이 이 동작을 해낼지를 보여 주지는 "
+                 "않습니다.")
+
+    def __init__(self, win: "EditorWindow"):
+        super().__init__()
+        from .. import correction_effect as ce
+
+        self.ce = ce
+        self.win = win
+        self.results: dict[str, dict] = {}  # motion label -> {"rows", "pick", "keys"}
+        self.notes: list[str] = []
+        self._stop = False
+        self._running = False
+        self._listed: tuple = ()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(4)
+        bar = QHBoxLayout()  # what to measure, then the result in a line (no row of its own: the 3D view keeps it)
+        bar.addWidget(QLabel("모션"))
+        self.which = QComboBox()
+        self.which.setToolTip("잴 사람 모션")
+        self.which.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.which.setMinimumContentsLength(16)
+        self.which.currentIndexChanged.connect(lambda _i: self._follow_choice())
+        bar.addWidget(self.which)
+        self.physics = QCheckBox("보조 힘도 재기")
+        self.physics.setChecked(app_settings().value("correction/physics", True, type=bool))
+        self.physics.setToolTip(self.PHYSICS_TIP)
+        self.physics.toggled.connect(lambda on: app_settings().setValue("correction/physics", bool(on)))
+        bar.addWidget(self.physics)
+        self.start = QPushButton("추천 보정 찾기")
+        self.start.setToolTip("고른 모션을 보정 조합 12가지로 리타게팅해 무결함 프레임을 재고, 가장 많은 보정을 추천합니다")
+        self.start.clicked.connect(self.run)
+        bar.addWidget(self.start)
+        self.stop = QPushButton("멈춤")
+        self.stop.clicked.connect(self._request_stop)
+        self.stop.setVisible(False)
+        bar.addWidget(self.stop)
+        self.progress = QProgressBar()
+        self.progress.setVisible(False)
+        self.progress.setMaximumWidth(220)
+        bar.addWidget(self.progress)
+        self.headline = QLabel("모션을 고르고 '추천 보정 찾기'를 누르세요.")
+        f = self.headline.font()
+        f.setPointSizeF(f.pointSizeF() * 1.1)
+        f.setBold(True)
+        self.headline.setFont(f)
+        self.headline.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)  # never widens the dock
+        self.headline.setContentsMargins(10, 0, 4, 0)
+        bar.addWidget(self.headline, 1)
+        self.apply_all = QPushButton("모두 추천으로 바꾸기")
+        self.apply_all.setToolTip("왼쪽 표의 모션을 모두 자기 추천 보정으로 다시 리타게팅합니다(이미 그 보정이면 그대로)")
+        self.apply_all.setEnabled(False)
+        self.apply_all.clicked.connect(self._apply_all)
+        bar.addWidget(self.apply_all)
+        bar.addWidget(help_button("보는 법", correction_help_html()))
+        lay.addLayout(bar)
+
+        self.preview = QPushButton("겹쳐 보기")
+        self.preview.setToolTip("고른 보정으로 만든 모션을 지금 모션 옆에 열고 겹쳐 비교를 켭니다. 달라진 부위가 색으로 "
+                                "보입니다")
+        self.preview.setEnabled(False)
+        self.preview.clicked.connect(self._preview)
+        self.apply = QPushButton("이 보정으로 바꾸기")
+        self.apply.setToolTip("고른 보정으로 이 모션을 다시 리타게팅합니다. 이름, 색, 라벨은 그대로입니다")
+        self.apply.setEnabled(False)
+        self.apply.clicked.connect(self._apply)
+        row_h = self.apply.sizeHint().height()  # both titles as tall as the buttons beside the right one
+
+        def titled(text, policy=QSizePolicy.Ignored):
+            label = QLabel(text)
+            f = label.font()
+            f.setBold(True)
+            label.setFont(f)
+            label.setSizePolicy(policy, QSizePolicy.Fixed)
+            label.setFixedHeight(row_h)
+            return label
+
+        self.motions = _table(self.MOTION_HEADS)
+        self.motions.itemSelectionChanged.connect(self._fill_settings)
+        left = QWidget()
+        a = QVBoxLayout(left)
+        a.setContentsMargins(0, 0, 4, 0)
+        a.setSpacing(2)
+        a.addWidget(titled("모션별 추천 보정"))
+        a.addWidget(self.motions, 1)
+        below = QWidget()
+        b = QVBoxLayout(below)
+        b.setContentsMargins(4, 0, 0, 0)
+        b.setSpacing(2)
+        head = QHBoxLayout()  # the chosen motion, the buttons for the chosen setting
+        self.title = titled("", QSizePolicy.Ignored)
+        head.addWidget(self.title, 1)
+        head.addWidget(self.preview)
+        head.addWidget(self.apply)
+        b.addLayout(head)
+        self.table = _table(self.SETTING_HEADS)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
+        b.addWidget(self.table, 1)
+        self.split = QSplitter(Qt.Horizontal)  # the motions | the chosen one's settings, side by side: half the height
+        self.split.addWidget(left)
+        self.split.addWidget(below)
+        self.split.setChildrenCollapsible(False)
+        self.split.setSizes([600, 700])
+        self._split_moved = False
+        self.split.splitterMoved.connect(lambda *_: setattr(self, "_split_moved", True))
+        lay.addWidget(self.split, 1)
+        self.note = QLabel("")  # the tab's bottom line: what was left out, 보조 힘 being for reference
+        self.note.setStyleSheet(f"color: {GREY.name()}")
+        self.note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)  # one line; all of it in the tooltip
+        self.note.setVisible(False)
+        lay.addWidget(self.note)
+        self._heads(self.motions, self.MOTION_HEADS)
+        self._heads(self.table, self._without_phys(self.SETTING_HEADS, 2))
+
+    # ---------------------------------------------------------------- choices
+    def humans(self) -> list[Item]:
+        return [it for it in self.win.scene.items if it.retarget]
+
+    def chosen(self) -> list[Item]:
+        key = self.which.currentData()
+        humans = self.humans()
+        if key == self.ALL:
+            return humans
+        return [it for it in humans if id(it) == key]
+
+    def choose(self, item: Item) -> bool:
+        """Pick this motion in the list (False when it is not a retargeted one)."""
+        self.refresh()
+        i = self.which.findData(id(item))
+        if i >= 0:
+            self.which.setCurrentIndex(i)
+        return i >= 0
+
+    def refresh(self) -> None:
+        """The motion list and whether physics can run (cheap: rebuilt only when the motions changed); a motion
+        closed leaves the tables, one retargeted again shows what it is made with now."""
+        humans = self.humans()
+        listed = tuple((id(it), it.label) for it in humans)
+        if listed != self._listed:
+            self._listed = listed
+            keep = self.which.currentData()
+            self.which.blockSignals(True)
+            self.which.clear()
+            for it in humans:
+                self.which.addItem(color_icon(it.color), it.label, id(it))
+            if len(humans) > 1:
+                self.which.addItem(f"열린 사람 모션 모두 ({len(humans)}개)", self.ALL)
+            sel = self.win.selected
+            i = self.which.findData(keep) if keep is not None else -1
+            if i < 0 and sel is not None:
+                i = self.which.findData(id(sel))
+            self.which.setCurrentIndex(max(i, 0))
+            self.which.blockSignals(False)
+            if self.results:
+                self._fill(self._motion())
+        why = self.win.scene.balance_problem("harness")
+        self.physics.setEnabled(not why and not self._running)
+        self.physics.setToolTip(self.PHYSICS_TIP + (f"\n\n지금은 쓸 수 없음: {why}" if why else ""))
+        self.start.setEnabled(bool(humans) and not self._running)
+        self._selection_changed()
+
+    def _follow_choice(self) -> None:
+        """The motion picked in the list: its row of the motions table, when it was measured."""
+        key = self.which.currentData()
+        it = next((x for x in self.humans() if id(x) == key), None)
+        if it is not None and it.label in self.results:
+            self._select_motion(it.label)
+
+    # ---------------------------------------------------------------- run
+    def run(self, items: list[Item] | None = None) -> None:
+        if self._running:
+            return
+        items = list(items) if items else self.chosen()
+        if not items:
+            self.win.status("보정 효과: 리타게팅한 사람 모션을 먼저 여세요", 5000)
+            return
+        physics = self.physics.isChecked() and self.physics.isEnabled()
+        self._stop, self._running = False, True
+        self.start.setVisible(False)
+        self.stop.setVisible(True)
+        self.stop.setEnabled(True)
+        self.progress.setRange(0, 0)
+        self.progress.setVisible(True)
+        self.refresh()
+        self.headline.setText(f"재는 중입니다… (모션 {len(items)}개, 보정 조합 12가지)")
+        self.headline.setStyleSheet("")
+
+        def progress(done, total, text):
+            self.win.bridge.gui.emit(lambda: self._progress(done, total, text))
+
+        def work():
+            try:
+                res = self.win.scene.correction_effect(items, controllers=["harness"] if physics else [],
+                                                       progress=progress, cancel=lambda: self._stop)
+                done = lambda: self._show(res, items)  # noqa: E731
+            except Exception as e:
+                done = lambda e=e: self._failed(e)  # noqa: E731
+            self.win.bridge.gui.emit(done)
+
+        threading.Thread(target=work, daemon=True, name="correction-effect").start()
+        QTimer.singleShot(0, self._fit)
+
+    FIT_ROWS = 10  # rows the tables get when 추천 보정 찾기 sizes the tab (the 3D view keeps FIT_KEEP of the window)
+    FIT_KEEP = 0.4
+
+    def _fit(self) -> None:
+        """추천 보정 찾기 sizes the 비교 tab: FIT_ROWS rows in each table, as far as the 3D view keeps FIT_KEEP of the
+        window."""
+        if not self.isVisible():
+            return
+        right = self.split.widget(1)
+        fixed = self.height() - self.split.height() + right.height() - self.table.height()  # bar, headline, title, buttons
+        want = fixed + self.table.horizontalHeader().height() + self.FIT_ROWS * \
+            self.table.verticalHeader().defaultSectionSize() + 2 * self.table.frameWidth() + 4
+        self.win.fit_bottom(self.win.docks["compare"], self, want, self.FIT_KEEP)
+
+    def _progress(self, done: int, total: int, text: str) -> None:
+        self.progress.setRange(0, max(total, 1))
+        self.progress.setValue(done)
+        self.progress.setFormat(f"%v / {total}")
+        if text:
+            self.win.status(f"보정 효과: {text}")
+
+    def _request_stop(self) -> None:
+        self._stop = True
+        self.stop.setEnabled(False)
+        self.win.status("보정 효과: 지금 단계가 끝나면 멈춥니다")
+
+    def _end(self) -> None:
+        self._running = False
+        self.start.setVisible(True)
+        self.stop.setVisible(False)
+        self.progress.setVisible(False)
+        self.refresh()
+
+    def _failed(self, e: Exception) -> None:
+        self._end()
+        self.headline.setText("재지 못했습니다")
+        self.headline.setStyleSheet(f"color: {RED.name()}")
+        self._note([f"{type(e).__name__}: {e}"])
+
+    # ---------------------------------------------------------------- results
+    @staticmethod
+    def _key(c) -> tuple:
+        """Corrections (foot_flat, swing_clearance_cm, self_collision, optimize) as compared: the same motion."""
+        c = list(c or ()) + [False] * (4 - len(c or ()))
+        return bool(c[0]), round(float(c[1] or 0.0), 3), bool(c[2]), bool(c[3])
+
+    def _now(self, item: Item) -> tuple:
+        return self._key(retarget_values(item.retarget))
+
+    def _open(self) -> dict[str, Item]:
+        return {it.label: it for it in self.humans()}
+
+    def _by(self, label: str) -> dict:
+        """This motion's measured rows by setting."""
+        return {r["setting"]: r for r in self.results[label]["rows"] if not r.get("error")}
+
+    def _show(self, res: dict, items: list[Item]) -> None:
+        """A run's result: its motions' rows replace what was measured of them before."""
+        ce = self.ce
+        self._end()
+        labels = list(dict.fromkeys(r["motion"] for r in res["rows"]))
+        for label in labels:
+            self.results[label] = {"rows": [r for r in res["rows"] if r["motion"] == label and r["setting"] != ce.PICK],
+                                   "pick": res["picks"].get(label) or {}, "keys": list(res["keys"])}
+        self.notes = (["멈춰서 끝난 모션만 보입니다."] if res["cancelled"] else []) + \
+            [f"{ce.CONTROLLER_KO.get(c, c)}: {why}." for c, why in res["unavailable"].items()] + \
+            (["사람 모션이 아니라 뺌: " + ", ".join(res["skipped"]) + "."] if res["skipped"] else [])
+        self._fill(labels[0] if labels else self._motion())
+
+    def _phys(self, a: dict, b: dict | None = None) -> str:
+        """보조 힘 (and falls) of one row, or of two as a → b."""
+        def one(r, key, f):
+            v = r.get(key)
+            return None if v is None else f(v)
+
+        h = [one(r, "harness_pct", lambda v: f"{v:.0f}%") for r in (a, b) if r is not None]
+        n = [one(r, "harness_falls", lambda v: f"{int(round(v))}") for r in (a, b) if r is not None]
+        if not any(h):
+            return ""
+        text = "체중 " + " → ".join(x or "–" for x in h)
+        if any(x not in (None, "0") for x in n):
+            text += " · 넘어짐 " + " → ".join(x or "–" for x in n)
+        return text
+
+    def _phys_cell(self, a: dict, b: dict | None = None, base: dict | None = None, grey=None,
+                   name: str = "이 보정") -> QTableWidgetItem:
+        """보조 힘 (and falls) of a row against base, or of a → b (보정 없음 → 추천): red when the falls grow against
+        보정 없음, green when they drop; when and why each fall happened in the tooltip (also those after the clip,
+        which are not counted: a fall can move over the end)."""
+        text = self._phys(a, b)
+        ref, mine = (a, b) if b is not None else (base, a)
+        color = grey
+        if text and grey is None and ref is not None and mine is not None:
+            f0, f1 = ref.get("harness_falls"), mine.get("harness_falls")
+            if f0 is not None and f1 is not None and f0 != f1:
+                color = RED if f1 > f0 else GREEN
+        tips = []
+        for label, r in ((("보정 없음", ref), (name, mine)) if ref is not None else (("", mine),)):
+            if r is None or r.get("harness_falls") is None:
+                continue
+            notes, n = r.get("harness_fall_notes") or [], r.get("harness_falls") or 0
+            said = ", ".join(notes) if notes else f"{n}번 넘어짐" if n else "넘어지지 않음"
+            tips.append(f"{label}: {said}" if label else said)
+        return _cell(text, True, color, "\n".join(tips) or None)
+
+    def _fill(self, select: str | None = None) -> None:
+        """The motions table (left): a measured motion a row (still open ones, in the scene's order)."""
+        ce, good = self.ce, self.ce.dq.GOOD
+        open_ = self._open()
+        for label in [x for x in self.results if x not in open_]:
+            del self.results[label]
+        labels = [x for x in open_ if x in self.results]
+        self.motions.blockSignals(True)
+        self.motions.clearContents()
+        self.motions.setRowCount(len(labels))
+        weight = []  # (frames, before, after) for the headline
+        for r, label in enumerate(labels):
+            it, by, p = open_[label], self._by(label), self.results[label]["pick"]
+            none, s = by.get("none") or {}, p.get("setting")
+            mine = by.get(s) or none
+            name = _cell(label, icon=color_icon(it.color))
+            name.setData(Qt.UserRole, label)
+            self.motions.setItem(r, 0, name)
+            applied = bool(p.get("corrections")) and self._key(p["corrections"]) == self._now(it)
+            excluded = p.get("excluded") or {}
+            tip = "\n".join((["모션에 이미 적용됨"] if applied else [])
+                            + [f"제외: {ce.SETTING_KO.get(k, k)} ({why})" for k, why in excluded.items()]) or None
+            text = "재지 못함" if s is None else (p.get("text") or ce.SETTING_KO[s]) + ("  ✓" if applied else "")
+            self.motions.setItem(r, 1, _cell(text, bold=True, tip=tip, color=GREY if s is None else None))
+            b, a = none.get(good), mine.get(good)
+            sign = ce.judge(a - b) if b is not None and a is not None else 0
+            self.motions.setItem(r, 2, _cell(ce.pct(b) if s == "none" else ce.pct_pair(b, a),
+                                             True, GREEN if sign > 0 else RED if sign < 0 else None, bold=True))
+            left = ce.remaining(mine)
+            self.motions.setItem(r, 3, _cell(", ".join(left) or "없음", color=None if left else GREEN))
+            if b is not None and a is not None:
+                weight.append((none.get("frames") or 0, b, a))
+        self.motions.resizeColumnsToContents()
+        _restretch(self.motions)
+        self.motions.blockSignals(False)
+        if not self._split_moved and labels:  # the motions table as wide as its columns, at most a little over half
+            total = sum(self.split.sizes())
+            head = self.motions.horizontalHeader()
+            want = sum(max(self.motions.sizeHintForColumn(c), head.sectionSizeHint(c))
+                       for c in range(self.motions.columnCount())) + 2 * self.motions.frameWidth() + 8 + \
+                self.motions.verticalScrollBar().sizeHint().width() + 12  # its margin, a scroll bar, some air
+            left = min(want, int(total * 0.55))
+            self.split.setSizes([left, total - left])
+        self._headline(labels, weight)
+        n = sum(1 for _ in self._to_apply())
+        self.apply_all.setText(f"모두 추천으로 바꾸기 ({n}개)" if n else "모두 추천으로 바꾸기")
+        self.apply_all.setEnabled(bool(n) and not self._running)
+        if labels:
+            self._select_motion(select if select in labels else labels[0])
+        else:
+            self._fill_settings()
+
+    def _headline(self, labels: list[str], weight: list[tuple]) -> None:
+        ce = self.ce
+        if not labels:
+            self.headline.setText("모션을 고르고 '추천 보정 찾기'를 누르세요.")
+            self.headline.setStyleSheet("")
+            return
+        total = sum(w for w, _, _ in weight)
+        before = sum(w * b for w, b, _ in weight) / total if total else None
+        after = sum(w * a for w, _, a in weight) / total if total else None
+        sign = ce.judge(after - before) if before is not None and after is not None else 0
+        if len(labels) == 1:
+            p = self.results[labels[0]]["pick"]
+            if p.get("setting") is None:
+                text = "추천할 보정을 고르지 못했습니다"
+            elif p["setting"] == "none":
+                text = f"무결함 프레임 {ce.pct(before)}"
+            else:
+                text = f"무결함 프레임 {ce.pct_pair(before, after)}"
+        else:
+            text = f"무결함 프레임 {ce.pct_pair(before, after)} (모션 {len(labels)}개)"
+        self.headline.setText(text)
+        self.headline.setStyleSheet(f"color: {GREEN.name()}" if sign > 0 else "")
+
+    def _select_motion(self, label: str) -> None:
+        for r in range(self.motions.rowCount()):
+            cell = self.motions.item(r, 0)
+            if cell is not None and cell.data(Qt.UserRole) == label:
+                if self.motions.currentRow() == r and self.motions.selectionModel().isRowSelected(r):
+                    self._fill_settings()
+                else:
+                    self.motions.selectRow(r)
+                return
+
+    def _motion(self) -> str | None:
+        """The label of the motion chosen in the motions table."""
+        rows = self.motions.selectionModel().selectedRows() if self.motions.selectionModel() else []
+        cell = self.motions.item(rows[0].row(), 0) if rows else None
+        return cell.data(Qt.UserRole) if cell is not None else None
+
+    def _fill_settings(self) -> None:
+        """The settings table (right): the chosen motion's settings, ★ 추천 first, then the most 무결함 프레임 first."""
+        ce, good = self.ce, self.ce.dq.GOOD
+        label = self._motion()
+        it = self._open().get(label) if label else None
+        self.table.blockSignals(True)
+        self.table.clearContents()
+        if it is None or label not in self.results:
+            self.table.setRowCount(0)
+            self.title.setText("")
+            self._note(self.notes)
+            self.table.blockSignals(False)
+            self._selection_changed()
+            return
+        res = self.results[label]
+        rows = [x for x in res["rows"] if not x.get("same_as")]
+        pick = res["pick"].get("setting")
+        by = self._by(label)
+        none = by.get("none") or {}
+        ok = sorted((x for x in rows if not x.get("error")),
+                    key=lambda x: (x["setting"] != pick, -(x.get(good) if x.get(good) is not None else -1.0)))
+        failed = [x for x in rows if x.get("error")]
+        phys = "harness_pct" in res["keys"]
+        self._heads(self.table, self.SETTING_HEADS if phys else self._without_phys(self.SETTING_HEADS, 2))
+        fix_col = 3 if phys else 2
+        self.table.setRowCount(len(ok) + len(failed))
+        now = self._now(it)
+        pick_row = None
+        for r, x in enumerate(ok + failed):
+            s = x["setting"]
+            text = x.get("text") or ce.SETTING_KO[s]
+            is_now = bool(x.get("corrections")) and self._key(x["corrections"]) == now
+            grey = GREY if x.get("excluded") or x.get("error") else None
+            name = _cell(("★ " if s == pick else "   ") + text + ("  (지금)" if is_now else "")
+                         + ("  (제외)" if x.get("excluded") else ""), bold=s == pick, color=grey)
+            name.setData(Qt.UserRole, s)
+            tips = []
+            if x.get("swing_tried"):
+                tips.append("스윙 발 높이별 무결함 프레임: " + ", ".join(f"{cm} cm {ce.pct(g)}"
+                                                                for cm, g in x["swing_tried"].items()))
+            if x.get("excluded"):
+                tips.append(f"제외: 손이 물체에서 멀어짐 ({x['excluded']})")
+            if x.get("error"):
+                tips.append(x["error"])
+            name.setToolTip("\n".join(tips) or None)
+            self.table.setItem(r, 0, name)
+            if s == pick:
+                pick_row = r
+            if x.get("error"):
+                self.table.setItem(r, 1, _cell("재지 못함", True, GREY))
+                continue
+            q = x.get(good)
+            change = None if s == "none" or q is None or none.get(good) is None else q - none[good]
+            sign = ce.judge(change) if change is not None else 0
+            self.table.setItem(r, 1, _cell(ce.pct(q) + (f" ({ce.fmt_points(change)})" if change is not None else ""),
+                                           True, grey or (GREEN if sign > 0 else RED if sign < 0 else None),
+                                           bold=s == pick))
+            fewer, more = ce.problem_changes(none, x) if s != "none" else ([], [])
+            self.table.setItem(r, fix_col, _cell(", ".join(fewer), color=grey or GREEN, tip="\n".join(fewer) or None))
+            self.table.setItem(r, fix_col + 1, _cell(", ".join(more), color=grey or RED, tip="\n".join(more) or None))
+            if phys:
+                self.table.setItem(r, 2, self._phys_cell(x, base=None if s == "none" else none, grey=grey))
+        self.table.resizeColumnsToContents()
+        self.table.setColumnWidth(fix_col, min(self.table.columnWidth(fix_col), 300))
+        _restretch(self.table)
+        self.title.setText(f"{label}의 보정별 결과")
+        same = [x for x in res["rows"] if x.get("same_as")]
+        whys = ", ".join(dict.fromkeys(x["same_why"] for x in same))
+        self._note(([f"같은 결과라 뺀 조합 {len(same)}개."] if same else []) + self.notes
+                   + ([self.PHYS_NOTE] if phys else []), [f"뺀 까닭: {whys}"] if same else [])
+        self.table.blockSignals(False)
+        if pick_row is not None:
+            self.table.selectRow(pick_row)
+        self._selection_changed()
+
+    def _note(self, lines: list[str], more: list[str] = ()) -> None:
+        """The grey line at the tab's bottom (hidden when empty): one line, all of it and `more` in its tooltip."""
+        self.note.setText("   ".join(lines))
+        self.note.setToolTip("\n".join([*lines, *more]) or None)
+        self.note.setVisible(bool(lines))
+
+    @staticmethod
+    def _without_phys(heads: list, col: int) -> list:
+        return heads[:col] + heads[col + 1:]
+
+    @staticmethod
+    def _heads(table: QTableWidget, heads: list[tuple[str, str]]) -> None:
+        table.setColumnCount(len(heads))
+        table.setHorizontalHeaderLabels([h for h, _ in heads])
+        for c, (_, tip) in enumerate(heads):
+            if tip:
+                table.horizontalHeaderItem(c).setToolTip(tip)
+
+    # ---------------------------------------------------------------- apply
+    def _to_apply(self):
+        """(motion, its 추천's corrections) of the measured motions still open, made otherwise now and not busy."""
+        open_ = self._open()
+        for label, res in self.results.items():
+            it, c = open_.get(label), res["pick"].get("corrections")
+            if it is not None and c and self._key(c) != self._now(it) and not it.handles.get("ui_busy"):
+                yield it, self._key(c)
+
+    def _target(self) -> tuple[Item, tuple, str] | None:
+        """(motion, corrections, them in words) of the setting chosen below."""
+        label = self._motion()
+        it = self._open().get(label) if label else None
+        rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
+        cell = self.table.item(rows[0].row(), 0) if rows else None
+        if it is None or cell is None or label not in self.results:
+            return None
+        row = self._by(label).get(cell.data(Qt.UserRole)) or {}
+        if not row.get("corrections"):
+            return None
+        return it, self._key(row["corrections"]), row.get("text") or self.ce.SETTING_KO[row["setting"]]
+
+    def _selection_changed(self) -> None:
+        if not hasattr(self, "apply"):
+            return
+        target = None if self._running else self._target()
+        ok = target is not None and target[1] != self._now(target[0]) and not target[0].handles.get("ui_busy")
+        self.apply.setEnabled(ok)
+        self.preview.setEnabled(ok)
+        n = 0 if self._running else sum(1 for _ in self._to_apply())
+        self.apply_all.setText(f"모두 추천으로 바꾸기 ({n}개)" if n else "모두 추천으로 바꾸기")
+        self.apply_all.setEnabled(bool(n))
+
+    def _apply(self) -> None:
+        target = self._target()
+        if target is None:
+            return
+        item, c, text = target
+        self.apply.setEnabled(False)
+        self.preview.setEnabled(False)
+        self.win.retarget_item(item, *c)
+        self.win.status(f"{item.label}: {text}(으)로 다시 리타게팅합니다", 6000)
+
+    def _apply_all(self) -> None:
+        todo = list(self._to_apply())
+        self.apply_all.setEnabled(False)
+        for it, c in todo:
+            self.win.retarget_item(it, *c)
+        self.win.status(f"모션 {len(todo)}개를 모션마다 추천 보정으로 다시 리타게팅합니다", 6000)
+
+    def _preview(self) -> None:
+        """겹쳐 보기: the chosen setting opened next to the motion (A: the motion as it is, B: the setting), overlay on."""
+        target = self._target()
+        if target is None:
+            return
+        item, (ff, sw, scol, opt), text = target
+        r = {"smooth_hz": (item.retarget or {}).get("smooth_hz", self.win.scene.opts.smooth), "foot_flat": ff,
+             "swing_clearance_cm": sw, "self_collision": scol, "optimize": opt}
+        self.preview.setEnabled(False)
+        self.win.status(f"{item.label}: {text}(으)로 만든 모션을 옆에 엽니다")
+
+        def work():
+            try:
+                new = self.win.scene.add(item.source, retarget=r)
+                done = lambda: (self.win.start_compare(ref=item, item=new) if item in self.win.scene.items else None,  # noqa: E731
+                                self.win.status(f"겹쳐 비교: A {item.label} (지금) · B {new.label} ({text})", 10000),
+                                self._selection_changed())
+            except Exception as e:
+                done = lambda e=e: (self.win.status(f"겹쳐 보기를 열지 못함 ({type(e).__name__}: {e})", 10000),  # noqa: E731
+                                    self._selection_changed())
+            self.win.bridge.gui.emit(done)
+
+        threading.Thread(target=work, daemon=True, name="correction-preview").start()
+
+
+# ------------------------------------------------------------------------------ 작업 흐름 (도움말)
+# the way from a capture to a dataset, a step each: (title, what to do and look at, button, what the button opens)
+WORKFLOW = [
+    ("모션 열기", "촬영한 모션 파일(FBX, BVH 등)을 엽니다. 사람 모션은 이때 로봇 모션으로 옮겨집니다(리타게팅). "
+              "처음에는 수십 초 걸리고, 다음부터는 바로 열립니다.", "열기...", "open"),
+    ("품질 확인", "인스펙터의 '무결함 프레임'을 봅니다. 논문에서 쓰는 여섯 가지 문제(자세 어긋남, 관절 한계, 발 뜸, "
+              "바닥 뚫림, 발 미끄러짐, 몸 겹침)가 없는 프레임의 비율입니다. 타임라인의 색 띠가 그 문제 구간이고, 분석 "
+              "탭의 '데이터 품질'에 문제별 비율이 나옵니다.", "분석 탭", "analysis"),
+    ("보정 고르기", "비교 탭의 '보정 효과'에서 '추천 보정 찾기'를 누릅니다. 보정 12가지를 재서 무결함 프레임이 가장 "
+                "많아지는 보정을 추천합니다(예: 무결함 프레임 61% → 100%). '겹쳐 보기'로 달라진 곳을 보고, "
+                "'이 보정으로 바꾸기'나 '모두 추천으로 바꾸기'를 누르면 바뀝니다.", "보정 효과", "correction"),
+    ("물리로 확인", "물리 모드(P)를 켜면 로봇이 그 동작을 실제로 따라 해 봅니다. 넘어지는지, 버티는 데 보조 힘이 얼마나 "
+                "드는지 봅니다. 균형 제어를 GMT로 고르면 실제 로봇의 제어기에 가장 가깝습니다(G1).", "물리 모드 켜기",
+     "physics"),
+    ("라벨 붙이기", "동작 구간에 이름(걷기, 앉기 등)을 붙입니다. 모션 옆에 라벨 파일이 있으면 그대로 읽고, 없으면 규칙 "
+                "파일로 자동 라벨을 붙입니다. 타임라인에서 고칠 수 있습니다.", "규칙 파일...", "rules"),
+    ("일괄 처리", "데이터셋 탭에 촬영 폴더를 넣고 '시작'을 누르면 모든 모션을 같은 방법으로 처리해 한 표로 보여 줍니다. "
+              "맨 위에 데이터셋 전체의 무결함 프레임이 나옵니다. '모션마다 추천 보정'을 켜면 3단계를 모션마다 알아서 하고, "
+              "보정 전과 후의 무결함 프레임을 함께 보여 줍니다. '물리'를 켜면 넘어지는 모션을 찾습니다.",
+     "데이터셋 탭", "dataset"),
+    ("내보내기", "기준(QC, 점수, 넘어짐)을 넘는 모션을 한 폴더에 모읍니다. 로봇 모션, 라벨, 목록 파일(manifest)이 "
+             "함께 나옵니다. 문제 구간은 잘라 낼 수 있습니다.", "내보내기...", "export"),
+]
+
+
+class WorkflowDialog(QDialog):
+    """도움말 > 작업 흐름: the steps from a capture to a dataset, each with a button to where it is done."""
+
+    def __init__(self, win: "EditorWindow"):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("작업 흐름: 모션캡처에서 데이터셋까지")
+        lay = QVBoxLayout(self)
+        intro = QLabel("모션 하나를 볼 때는 1–5단계, 촬영 전체를 데이터셋으로 만들 때는 6–7단계를 씁니다. 버튼을 누르면 "
+                       "그 일을 하는 곳이 열립니다.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(10)
+        for r, (title, text, button, key) in enumerate(WORKFLOW):
+            head = QLabel(f"<b>{r + 1}. {escape(title)}</b>")
+            head.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+            grid.addWidget(head, r, 0)
+            body = QLabel(text)
+            body.setWordWrap(True)
+            body.setMinimumWidth(460)
+            grid.addWidget(body, r, 1)
+            b = QPushButton(button)
+            b.clicked.connect(lambda _=False, k=key: self.go(k))
+            grid.addWidget(b, r, 2, Qt.AlignTop)
+        lay.addLayout(grid)
+        foot = QHBoxLayout()
+        manual = QPushButton("사용 설명서")
+        manual.clicked.connect(lambda: win.open_doc("manual.md"))
+        foot.addWidget(manual)
+        foot.addStretch(1)
+        close = QPushButton("닫기")
+        close.clicked.connect(self.close)
+        foot.addWidget(close)
+        lay.addLayout(foot)
+
+    def go(self, key: str) -> None:
+        w = self.win
+
+        def dock(name, page=None):
+            d = w.docks[name]
+            d.show()
+            d.raise_()
+            if page is not None:
+                w.compare_tabs.setCurrentWidget(page)
+
+        if key == "open":
+            w.a_open.trigger()
+        elif key == "analysis":
+            dock("analysis")
+        elif key == "correction":
+            dock("compare", w.correction_panel)
+            w.correction_panel.refresh()
+        elif key == "physics":
+            if not w.a_physics.isChecked():
+                w.a_physics.trigger()
+        elif key == "rules":
+            w.pick_label_rules()
+        elif key == "dataset":
+            dock("dataset")
+        elif key == "export":
+            dock("dataset")
+            w.dataset.export()
+
+
+def style_metric_sections(table: QTableWidget, names: list[str], ncols: int) -> None:
+    """The section title rows of the metric table (METRIC_SECTIONS): bold on a darker band; hidden when every row
+    below them (up to the next title) is."""
+    band = QColor(60, 66, 80)
+    for r, n in enumerate(names):
+        if n not in METRIC_SECTIONS:
+            continue
+        nxt = next((k for k in range(r + 1, len(names)) if names[k] in METRIC_SECTIONS), len(names))
+        table.setRowHidden(r, all(table.isRowHidden(k) for k in range(r + 1, nxt)))
+        head = table.verticalHeaderItem(r)
+        if head is not None:
+            f = head.font()
+            f.setBold(True)
+            head.setFont(f)
+        for c in range(ncols):
+            cell = table.item(r, c) or QTableWidgetItem("")
+            cell.setBackground(QBrush(band))
+            cell.setFlags(Qt.ItemIsEnabled)
+            table.setItem(r, c, cell)
+
+
 def metric_tip(name: str) -> str:
     """Hover text of one metric row: its name and what it measures."""
     desc = METRIC_DESC.get(name)
@@ -2695,8 +3464,9 @@ def help_button(text: str, html: str, icon_only: bool = False) -> QToolButton:
 LABEL_SOURCES = {"file": "파일", "auto": "자동"}  # where a row's labels came from (retlens.batch)
 # the 데이터셋 table's columns (retlens.batch.COLUMNS): shown at first, shown once a row has a value, the rest from
 # the header's right-click menu (the user's picks are kept)
-BATCH_SHOWN = ("name", "folder", "duration_s", "retarget_score", "qc", "main_loss", "problems_s", "worst_problem")
-BATCH_WHEN_FILLED = ("objects", "hand_obj_reach_pct", "labels", "label_segments", "phys_falls", "phys_first_cause",
+BATCH_SHOWN = ("name", "folder", "duration_s", "good_frames_pct", "worst_problem", "qc")
+BATCH_WHEN_FILLED = ("correction", "good_frames_before_pct", "objects", "hand_obj_reach_pct", "labels", "label_segments",
+                     "phys_falls", "phys_first_cause",
                      "phys_harness_pct", "phys_ok", "phys_error", "error", "props_error", "take_warning",
                      "file_warnings")
 
@@ -2732,7 +3502,9 @@ class BatchModel(QAbstractTableModel):
                 return (0, float(QC_SORT[v]), "")
             return (1, 0.0, "") if v is None or v == "" else (0, float(v), "") if isinstance(v, (int, float)) else (0, 0.0, str(v))
         if role == Qt.ToolTipRole:
-            return "\n".join(x for x in (r.get("file"), r.get("error"), r.get("qc_notes"), r.get("phys_ok"),
+            return "\n".join(x for x in (r.get("file"), r.get("error"), r.get("qc_notes"),
+                                         f"자동 보정: {r['correction']} ({r['correction_why']})" if r.get("correction_why")
+                                         else "", r.get("phys_ok"),
                                          r.get("phys_error"), r.get("props_error"),
                                          f"넘어짐 원인: {r['phys_fall_causes']}" if r.get("phys_fall_causes") else "") if x)
         if role == Qt.ForegroundRole:
@@ -2798,6 +3570,12 @@ class BatchFilter(QSortFilterProxyModel):
         return self.sourceModel().data(a, Qt.UserRole) < self.sourceModel().data(b, Qt.UserRole)
 
 
+def _duration(s: float) -> str:
+    """'45초', '12.5분', '3.2시간': a length of time as the dataset tab says it."""
+    s = float(s or 0.0)
+    return f"{s:.0f}초" if s < 120 else f"{s / 60:.1f}분" if s < 7200 else f"{s / 3600:.1f}시간"
+
+
 class DatasetPanel(QWidget):
     """데이터셋 일괄 처리: folders of motions retargeted (with the 리타게팅 menu's corrections) and measured in the
     background, a row each in a table to sort and filter, the worst first if wanted; a double click opens a
@@ -2828,9 +3606,14 @@ class DatasetPanel(QWidget):
         self.auto = QCheckBox("자동 라벨")
         self.auto.setToolTip("라벨 파일이 없는 모션은 규칙 파일대로 자동 라벨을 붙여 셉니다(규칙 파일: ⋯ 메뉴나 인스펙터)")
         top.addWidget(self.auto)
+        self.correct = QCheckBox("모션마다 추천 보정")
+        self.correct.setToolTip("리타게팅 메뉴의 보정 대신, 모션마다 비교 탭 '보정 효과'와 같은 방법으로 무결함 프레임이 "
+                                "가장 많아지는 보정을 찾아 씁니다. 표의 '자동 보정' 열에 어떤 보정인지, '보정 전 무결함 프레임' "
+                                "열에 보정 없이 몇 %였는지 나옵니다. 모션 하나에 몇 초 더 걸리고, 내보내기도 그 보정으로 씁니다")
+        top.addWidget(self.correct)
         self.start = QPushButton("시작")
-        self.start.setToolTip("폴더의 모션을 리타게팅 메뉴의 보정으로 리타게팅하고 잽니다. 처음 리타게팅하는 모션은 하나에 "
-                              "수십 초, 계산해 둔 것은 바로 나옵니다")
+        self.start.setToolTip("폴더의 모션을 리타게팅 메뉴의 보정(또는 모션마다 추천 보정)으로 리타게팅하고 잽니다. 처음 "
+                              "리타게팅하는 모션은 하나에 수십 초, 계산해 둔 것은 바로 나옵니다")
         self.start.clicked.connect(self.run)
         top.addWidget(self.start)
         self.export_btn = QPushButton("내보내기...")
@@ -2864,6 +3647,16 @@ class DatasetPanel(QWidget):
         more.setMenu(menu)
         top.addWidget(more)
         lay.addLayout(top)
+        self.headline = QLabel()  # the dataset's 무결함 프레임 (and before -> after with 자동 보정), once rows have it
+        f = self.headline.font()
+        f.setPointSizeF(f.pointSizeF() * 1.2)
+        f.setBold(True)
+        self.headline.setFont(f)
+        self.headline.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.headline.setToolTip(dq.definition_ko() + "\n\n데이터셋 전체는 모든 모션의 시간을 합쳐 셉니다(긴 모션이 더 크게 "
+                                 "셈)")
+        self.headline.setVisible(False)
+        lay.addWidget(self.headline)
         self.filter_row = QWidget()  # once there are rows
         mid = QHBoxLayout(self.filter_row)
         mid.setContentsMargins(0, 0, 0, 0)
@@ -2992,12 +3785,12 @@ class DatasetPanel(QWidget):
         key = batch.COLUMNS[col][0] if 0 <= col < len(batch.COLUMNS) else None
         desc = self.table.horizontalHeader().sortIndicatorOrder() == Qt.DescendingOrder
         return work.dataset_state(self.folders, self.physics.isChecked(), self.auto.isChecked(), self.find.text(),
-                                  self.qc.currentData() or "", key, desc, base_dir)
+                                  self.qc.currentData() or "", key, desc, base_dir, auto_correct=self.correct.isChecked())
 
     def fingerprint(self) -> tuple:
         """What of this tab a save would change, for the title's unsaved mark: folders and options (not the
         filter or sort, as the view's speed is not)."""
-        return tuple(self.folders), self.physics.isChecked(), self.auto.isChecked()
+        return tuple(self.folders), self.physics.isChecked(), self.auto.isChecked(), self.correct.isChecked()
 
     _cache_fill = 0  # which fill from the cache is current (a newer one, a run or 비우기 drops the older)
 
@@ -3018,6 +3811,7 @@ class DatasetPanel(QWidget):
             folders.append(path)
         self._clear()
         self.physics.setChecked(bool(d.get("physics")))
+        self.correct.setChecked(bool(d.get("auto_correct")))
         self.auto.setChecked(bool(d.get("auto_labels")))
         self.add_folders(folders)
         self.find.setText(d.get("find") or "")
@@ -3041,7 +3835,7 @@ class DatasetPanel(QWidget):
 
         def work_():
             files = batch.motion_files([f for f in folders if os.path.isdir(f)])
-            runner = batch.Batch(opts, log=lambda *_: None)
+            runner = self.runner(opts)
             rows = []
             for f in files:
                 if token != self._cache_fill:
@@ -3080,7 +3874,12 @@ class DatasetPanel(QWidget):
         return batch.BatchOptions(robot=o.robot, smooth=o.smooth, fps=o.fps, csv_fps=o.csv_fps,
                                   smpl_model_dir=o.smpl_model_dir, foot_flat=o.foot_flat,
                                   swing_clearance_cm=o.swing_clearance_cm, self_collision=o.self_collision,
-                                  physics=self.physics.isChecked(), rules=rules or None)
+                                  optimize=o.optimize, physics=self.physics.isChecked(), rules=rules or None,
+                                  auto_correct=self.correct.isChecked())
+
+    def runner(self, opts: batch.BatchOptions, log=None) -> batch.Batch:
+        """A batch with these options."""
+        return batch.Batch(opts, log=log or (lambda *_: None))
 
     def run(self) -> None:
         """Process the folders in the background; rows come in as they are done."""
@@ -3100,7 +3899,7 @@ class DatasetPanel(QWidget):
         self._begin(len(files))
         self._apply_columns()
         self._show_totals()
-        runner = batch.Batch(opts, log=self.win.scene.log)
+        runner = self.runner(opts, self.win.scene.log)
 
         def progress(done, total, row):
             self.win.bridge.gui.emit(lambda: self._row_done(done, total, row))
@@ -3149,7 +3948,9 @@ class DatasetPanel(QWidget):
         if not export_dialogs.confirm_folder(self, out, "데이터셋 내보내기"):
             return
         try:
-            exporter = dataset.Exporter(self.options(), eopts, out, log=self.win.scene.log)
+            opts = self.options()
+            exporter = dataset.Exporter(opts, eopts, out, runner=self.runner(opts, self.win.scene.log),
+                                        log=self.win.scene.log)
         except Exception as e:
             QMessageBox.warning(self, "데이터셋 내보내기", f"{type(e).__name__}: {e}")
             return
@@ -3189,9 +3990,18 @@ class DatasetPanel(QWidget):
         self.progress.setValue(done)
         filled = {k for k in BATCH_WHEN_FILLED  # a count of 0 says nothing, except 0 falls
                   if row.get(k) not in (None, "") and (row.get(k) != 0 or k == "phys_falls")}
-        if not filled <= self._filled:
+        new = filled - self._filled
+        if new:
             self._filled |= filled
             self._apply_columns()
+        if done > 1:  # a column shown later, or a longer 자동 보정 name, fits its text (the first row sizes them all)
+            cols = [k for k in new]
+            text = row.get("correction") or ""
+            if len(text) > getattr(self, "_correction_len", 0):
+                self._correction_len = len(text)
+                cols.append("correction")
+            for k in dict.fromkeys(cols):
+                self.table.resizeColumnToContents(next(c for c, (key, *_r) in enumerate(batch.COLUMNS) if key == k))
         self.filter_row.setVisible(True)
         now = time.monotonic()  # the totals go over every row: twice a second is enough while rows pour in
         if done >= total or now - getattr(self, "_totals_at", 0.0) > 0.5:
@@ -3203,6 +4013,8 @@ class DatasetPanel(QWidget):
     def _finished(self) -> None:
         self._end()
         self._show_totals()
+        for k in ("correction", "worst_problem"):  # the longest text is known now
+            self.table.resizeColumnToContents(next(c for c, (key, *_r) in enumerate(batch.COLUMNS) if key == k))
         t = batch.totals(self.model.rows)
         self.win.status(f"일괄 처리 {'멈춤' if self._stop else '끝'}: 모션 {t['read']}개 · 오류 {t['errors']}개", 8000)
         self._close_after("일괄 처리 멈춤")
@@ -3221,12 +4033,22 @@ class DatasetPanel(QWidget):
 
     def _show_totals(self) -> None:
         if not self.model.rows:
+            self.headline.setVisible(False)
             self.summary.setText("" if self._running else
                                  "폴더 추가...로 촬영 폴더를 고르고 시작을 누릅니다." if not self.folders else
                                  "시작을 누르면 폴더의 모션을 리타게팅하고 재서 한 줄씩 모읍니다.")
             return
         t = batch.totals(self.model.rows)
         parts = [f"모션 {t['read']}개", f"{t['total_s'] / 60:.1f}분", f"QC FAIL {t['qc_fail']}", f"WARN {t['qc_warn']}"]
+        head = ""
+        if t.get("good_frames_pct") is not None:  # the dataset's own number, above the table (retlens.data_quality)
+            head = (f"데이터셋 무결함 프레임 {t['good_frames_pct']:.0f}% "
+                    f"(잰 {_duration(t['quality_s'])} 중 {_duration(t['good_s'])})")
+            if t.get("corrected") and t.get("good_frames_before_pct") is not None:
+                head += (f" · 추천 보정으로 {t['good_frames_before_pct']:.0f}% → {t['good_frames_after_pct']:.0f}% "
+                         f"(보정한 모션 {t['corrected']}개)")
+        self.headline.setText(head)
+        self.headline.setVisible(bool(head))
         n = len(self.model.rows)
         if n < self._total and self._from_cache and not self._running:  # what the cache had for these options
             parts.insert(0, f"계산해 둔 결과 {n} / {self._total} (시작을 누르면 나머지를 계산)")
@@ -3470,7 +4292,7 @@ class LabelPickDialog(QDialog):
         if files:
             n_def = len(self.defined)
             src = QLabel(f"라벨 정의 {n_def}개: " + ", ".join(os.path.basename(f) for f in files))
-            src.setToolTip("\n".join(files) + "\n(자동 라벨 규칙 파일: 인스펙터 > 라벨 > 규칙 파일...)")
+            src.setToolTip("\n".join(files) + "\n(자동 라벨 규칙 파일: 환경 설정이나 인스펙터 > 라벨 > 규칙 파일...)")
             src.setStyleSheet("color: gray")
             lay.addWidget(src)
         self.box.currentTextChanged.connect(self._show)
@@ -3494,7 +4316,7 @@ class LabelPickDialog(QDialog):
                               "자동 라벨을 눌러 보면 이유가 나옵니다")
         else:
             self.hint.setText("라벨 정의 파일(자동 라벨 규칙)이 정해지지 않아 열린 모션의 라벨만 보입니다. "
-                              "인스펙터 > 라벨 > 규칙 파일...에서 고릅니다")
+                              "환경 설정이나 인스펙터 > 라벨 > 규칙 파일...에서 고릅니다")
 
     def label(self) -> str | None:
         t = self.box.currentText().strip()
@@ -3621,13 +4443,14 @@ class SettingsDialog(QDialog):
         ("gmt", "GMT 폴더", None, "gmt_dir"),
         ("robot_usd", "로봇 USD (선택)", "USD (*.usd *.usda *.usdc *.usdz);;모든 파일 (*)", "robot_usd"),
         ("video", "동영상 저장 폴더", None, "video_dir"),
+        ("label_rules", "자동 라벨 규칙 파일", "규칙 파일 (*.yaml *.yml *.json);;모든 파일 (*)", "label_rules"),
     ]
     TIPS = {"robot": "리타게팅하고 보여 주는 로봇입니다. 아무 휴머노이드의 MJCF(.xml)나 URDF(.urdf)를 고르면 다리·팔·발과 "
                      "관절 역할을 모델에서 찾습니다(떠 있는 몸통, 다리 둘, 팔 둘이 있어야 함). 내장 로봇은 이름으로 적습니다: "
                      "unitree_g1 (내장 Unitree G1, 비우면 이것), unitree_g1_with_hands (G1 + Dex3 손). "
                      "바꾸면 다시 시작할 때 적용됩니다.",
-            "isaac": "동영상 저장과 물리 모드의 '보조 힘 (Isaac)'에 씁니다. 설치 폴더(python.bat이 있는 곳)나 python.bat을 "
-                     "고르세요.",
+            "isaac": "개발용: Isaac 녹화와 물리 모드의 '보조 힘 (Isaac)'에 씁니다. 설치 폴더(python.bat이 있는 곳)나 "
+                     "python.bat을 고르세요.",
             "robot_usd": "Isaac이 시뮬레이션·녹화에 쓰는 로봇 USD입니다. 비우면 NVIDIA 에셋 서버의 Unitree G1을 받아 씁니다"
                          "(인터넷 필요). 오프라인이면 로컬에 둔 G1 USD(참조 파일 포함)나 사내 Nucleus 주소를 지정하세요. "
                          "바꾸면 물리 결과를 따로 계산합니다.",
@@ -3635,7 +4458,11 @@ class SettingsDialog(QDialog):
             "smpl": "AMASS SMPL-X 파일을 열 때 씁니다. smplx\\SMPLX_NEUTRAL.npz가 들어 있는 폴더를 고르세요.",
             "gmt": "물리 모드의 균형 제어 '추적 정책 (GMT)'에 씁니다. assets\\pretrained_checkpoints\\pretrained.pt가 있는 "
                    "GMT 폴더를 고르세요(설치 도우미가 받으면 자동으로 채워짐).",
-            "video": "'동영상 저장'이 MP4를 쓰는 폴더입니다."}
+            "video": "'동영상 저장'이 MP4를 쓰는 폴더입니다. MP4는 ffmpeg로 만듭니다(PATH나 C:\\ffmpeg\\bin. 없으면 GIF).",
+            "label_rules": "자동 라벨에 쓰는 규칙 파일(YAML·JSON)입니다. 라벨러를 부르는 파일도 됩니다. 인스펙터 > 라벨 > "
+                     "규칙 파일...에서 고르는 것과 같은 설정입니다. 비우면 RetLens에 들어 있는 모션 라벨러를 씁니다."}
+
+    DEV_ROWS = ("isaac", "robot_usd")  # shown only with 개발용: Isaac Sim on
 
     def __init__(self, win: "EditorWindow"):
         super().__init__(win)
@@ -3650,12 +4477,13 @@ class SettingsDialog(QDialog):
         intro.setWordWrap(True)
         lay.addWidget(intro)
 
-        box = QGroupBox("외부 프로그램과 폴더")
+        box = QGroupBox("외부 프로그램, 폴더, 파일")
         grid = QGridLayout(box)
         grid.setColumnStretch(1, 1)
         self.edits: dict[str, QLineEdit] = {}
         self.status: dict[str, QLabel] = {}
         self.fetch: dict[str, QPushButton] = {}  # 받는 곳: shown while that one is missing
+        self.row_widgets: dict[str, list] = {}
         for r, (key, label, filt, field_name) in enumerate(self.ROWS):
             name = QLabel(f"<b>{label}</b>")
             name.setToolTip(self.TIPS[key])
@@ -3680,6 +4508,7 @@ class SettingsDialog(QDialog):
             st.setTextInteractionFlags(Qt.TextSelectableByMouse)
             grid.addWidget(st, 2 * r + 1, 1, 1, 3)
             self.edits[key], self.status[key] = edit, st
+            self.row_widgets[key] = [name, edit, browse, st] + ([self.fetch[key]] if key in self.fetch else [])
         lay.addWidget(box)
 
         libbox = QGroupBox("모션 폴더 (프로젝트 패널에 나오는 폴더)")
@@ -3772,6 +4601,13 @@ class SettingsDialog(QDialog):
         self.check_updates.setChecked(s.check_updates)
         self.check_updates.setToolTip("새 버전이 있으면 상태바에 '업데이트' 단추가 나옵니다. 아무것도 내려받지 않고, 버전만 봅니다")
         pf.addWidget(self.check_updates, r + 1, 1, 1, 2)
+        self.dev_isaac = QCheckBox("개발용: Isaac Sim 쓰기 (물리 모드 '보조 힘 (Isaac)', Isaac 녹화)")
+        self.dev_isaac.setChecked(s.dev_isaac)
+        self.dev_isaac.setToolTip("평소에는 끄세요. 동영상 저장과 물리 모드는 Isaac Sim 없이 MuJoCo로 돌아갑니다. 켜면 "
+                                  "Isaac Sim 설치 폴더·로봇 USD 칸, 균형 제어 '보조 힘 (Isaac)', 파일 메뉴의 'Isaac으로 "
+                                  "동영상 저장', 설치 도우미의 Isaac Sim이 나옵니다")
+        self.dev_isaac.toggled.connect(lambda _=False: self.refresh())
+        pf.addWidget(self.dev_isaac, r + 2, 1, 1, 2)
         lay.addWidget(prog)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
@@ -3794,9 +4630,8 @@ class SettingsDialog(QDialog):
         """The settings as filled in (not saved yet)."""
         vals = {f: self.edits[k].text().strip().strip('"') for k, _, _, f in self.ROWS}
         return settings.Settings(**vals, library_dirs=list(self._extra_libs), api_enabled=self.api_on.isChecked(),
-                                 api_port=int(self.api_port.value()),
-                                 label_rules=settings.load().label_rules,  # picked in 인스펙터 > 라벨, kept as it is
-                                 check_updates=self.check_updates.isChecked())
+                                 api_port=int(self.api_port.value()), check_updates=self.check_updates.isChecked(),
+                                 dev_isaac=self.dev_isaac.isChecked())
 
     def _schedule(self) -> None:
         self._timer.start(250)  # check once typing pauses
@@ -3808,16 +4643,24 @@ class SettingsDialog(QDialog):
         found_auto = {"isaac": settings.find_isaac(auto).path, "blender": settings.find_blender(auto).path,
                       "smpl": settings.find_smpl(auto).path, "gmt": settings.find_gmt(auto).path,
                       "video": settings.video_dir(auto)}
+        for key in self.DEV_ROWS:
+            for w in self.row_widgets[key]:
+                w.setVisible(s.dev_isaac)
         for key, _, _, _ in self.ROWS:
             if key == "robot":
                 self.edits[key].setPlaceholderText("비우면 내장 Unitree G1 · 손 달린 G1: unitree_g1_with_hands")
             elif key == "robot_usd":
                 self.edits[key].setPlaceholderText("비우면 NVIDIA 에셋 서버의 Unitree G1 (인터넷 필요)")
+            elif key == "label_rules":
+                env = os.environ.get("RETLENS_LABEL_RULES", "")  # = retlens.autolabel.ENV
+                self.edits[key].setPlaceholderText(f"자동: {env} (환경변수 RETLENS_LABEL_RULES)" if env else
+                                                   "비우면 기본: 모션 라벨러")
             else:
                 self.edits[key].setPlaceholderText(f"자동: {found_auto[key]}" if found_auto[key] else "자동: 찾지 못함")
-            self.status[key].setText(check_html(checks[key]))
+            chk = checks.get(key)  # the rule file is checked only once one is set
+            self.status[key].setText(check_html(chk) if chk is not None else "")
             if key in self.fetch:
-                self.fetch[key].setVisible(not checks[key].ok)
+                self.fetch[key].setVisible(chk is not None and not chk.ok)
         for key, st in self.prog_status.items():
             st.setText(check_html(checks[key]))
         bad = checks.get("settings")
@@ -3862,9 +4705,14 @@ class SettingsDialog(QDialog):
 
     def accept(self) -> None:
         self._merge_saved(typed_wins=True)  # an install that finished in the background keeps the path it saved
+        rules_before = settings.load(reload=True).label_rules
         settings.save(self.current())
         self.win.apply_settings()
         super().accept()
+        rules = settings.load().label_rules
+        if os.path.normcase(rules) != os.path.normcase(rules_before) and rules and self.win.scene.items:
+            self.win.status("자동 라벨 규칙 파일을 바꿨습니다. 다음에 여는 모션부터 씁니다. 이미 연 모션은 "
+                            "타임라인 우클릭 > 라벨 > 열린 모션 모두 자동 라벨로 다시 붙입니다", 12000)
         if not same_robot_spec(settings.robot_spec(), self.win.scene.opts.robot):
             robot = settings.find_robot()
             QMessageBox.information(self.win, APP_NAME, "로봇 모델은 RetLens를 다시 시작하면 바뀝니다." + (
@@ -3958,7 +4806,7 @@ class SetupAssistant(QDialog):
             line.addWidget(act)
             v.addLayout(line)
             rows.addWidget(box)
-            self.ui[key] = {"text": text, "act": act, "bar": bar, "stop": stop}
+            self.ui[key] = {"text": text, "act": act, "bar": bar, "stop": stop, "box": box}
         rows.addStretch(1)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -3976,7 +4824,9 @@ class SetupAssistant(QDialog):
     def refresh(self) -> None:
         if self.running:
             return
-        for u in self.ui.values():
+        shown = self.prereqs.keys()  # Isaac Sim with 개발용 on only
+        for key, u in self.ui.items():
+            u["box"].setVisible(key in shown)
             u["act"].setEnabled(False)
         self.again.setEnabled(False)
 
@@ -4170,6 +5020,11 @@ class EditorWindow(QMainWindow):
         self.project = ProjectPanel(self, library)
         self.analysis = AnalysisPanel(self)
         self.compare_panel = ComparePanel(self)
+        self.correction_panel = CorrectionPanel(self)
+        self.compare_tabs = QTabWidget()  # 비교: 겹쳐 비교 and 보정 효과
+        self.compare_tabs.setDocumentMode(True)
+        self.compare_tabs.addTab(self.compare_panel, "겹쳐 비교")
+        self.compare_tabs.addTab(self.correction_panel, "보정 효과")
         self.dataset = DatasetPanel(self)
         self.console = QPlainTextEdit()
         self.console.setReadOnly(True)
@@ -4247,7 +5102,7 @@ class EditorWindow(QMainWindow):
         tl = self._dock("timeline", "타임라인", self.timeline, B)
         proj = self._dock("project", "프로젝트", self.project, B)
         ana = self._dock("analysis", "분석", self.analysis, B)
-        cmp = self._dock("compare", "비교", self.compare_panel, B)
+        cmp = self._dock("compare", "비교", self.compare_tabs, B)
         data = self._dock("dataset", "데이터셋", self.dataset, B)
         con = self._dock("console", "콘솔", self.console, B)
         self.splitDockWidget(tl, proj, Qt.Vertical)
@@ -4284,7 +5139,10 @@ class EditorWindow(QMainWindow):
         self.a_open = act("열기...", self.open_dialog, "Ctrl+O", QStyle.SP_DialogOpenButton,
                           tip="모션 파일 열기 (BVH / FBX / AMASS SMPL-X npz / 로봇 npz·csv·pkl)")
         self.a_video = act("선택한 모션 동영상 저장", lambda: self.save_video(self.selected), "Ctrl+E",
-                           QStyle.SP_DialogSaveButton, tip="선택한 모션을 Isaac Sim으로 녹화해 MP4로 저장")
+                           QStyle.SP_DialogSaveButton, tip="선택한 모션을 MuJoCo로 그려 MP4로 저장합니다(사람 뼈대, 시간, "
+                                                           "라벨, 문제 구간 자막). 물리 모드면 그 결과를 그립니다")
+        self.a_video_isaac = act("Isaac으로 동영상 저장 (개발용)", lambda: self.save_video(self.selected, "isaac"),
+                                 tip="선택한 모션을 Isaac Sim으로 녹화합니다(환경 설정 > 개발용)")
         self.a_video_dir = act("동영상 폴더 열기", lambda: self.open_path(sc.opts.video_dir))
         self.a_batch = act("폴더 일괄 처리...", lambda: (self.docks["dataset"].show(), self.docks["dataset"].raise_(),
                                                     self.dataset._add_folder()),
@@ -4325,7 +5183,7 @@ class EditorWindow(QMainWindow):
         self.a_save_labels = act("라벨 CSV로 저장...", lambda: self.selected is not None and
                                  self.save_labels_dialog(self.selected))
         self.a_remove_all = act("모두 제거...", self.remove_all)
-        for a in (self.a_video, self.a_remove, self.a_remove_all, self.a_save_as):  # select() / the items event: on
+        for a in (self.a_video, self.a_video_isaac, self.a_remove, self.a_remove_all, self.a_save_as):  # select(): on
             a.setEnabled(False)
         self.a_play = act("재생 / 일시정지", sc.toggle_play, "Space", QStyle.SP_MediaPlay)
         self.a_home = act("처음으로", lambda: sc.seek(0.0), "Home", QStyle.SP_MediaSkipBackward)
@@ -4341,7 +5199,7 @@ class EditorWindow(QMainWindow):
         self.a_physics = act("물리 모드", self.set_physics, "P", checkable=True,
                              tip="로봇을 물리 시뮬레이션 결과로 그립니다 (P). ▾에서 균형 제어를 고릅니다")
         self.a_cancel = act("작업 취소", lambda: self.cancel_all(), icon=QStyle.SP_BrowserStop,
-                            tip="대기 중이거나 돌고 있는 물리 계산(Isaac·MuJoCo)과 동영상 녹화, 여는 중인 작업 세션과 "
+                            tip="대기 중이거나 돌고 있는 물리 계산과 동영상 만들기, 여는 중인 작업 세션과 "
                                 "모션 파일(지금 여는 파일 다음부터)을 멈춥니다")
         self.a_session_open = act("작업 세션 열기...", self.open_session_dialog, "Ctrl+Shift+O")
         self.a_session_save = act("작업 세션 저장", lambda: self.save_session(), "Ctrl+S",
@@ -4357,13 +5215,16 @@ class EditorWindow(QMainWindow):
         self.a_reset = act("레이아웃 초기화", self.reset_layout)
         self.a_browser = act("브라우저에서 씬 열기", lambda: QDesktopServices.openUrl(QUrl(self.url)))
         self.a_readme = act("사용 설명서", lambda: self.open_doc("manual.md"))
+        self.a_workflow = act("작업 흐름 (모션캡처 → 데이터셋)", self.show_workflow,
+                              tip="모션을 열어 확인하고, 보정을 고르고, 물리로 보고, 라벨을 붙여 데이터셋으로 내보내는 "
+                                  "순서와 각 단계를 하는 곳")
         self.a_labels = act("CMU 동작 목록", lambda: self.open_doc("cmu_motion_labels.md"))
         self.a_folders = act("데이터 폴더 열기", lambda: self.open_path(app_paths.user_dir()),
                              tip="캐시·업로드·로그가 있는 폴더 (설치판: %LOCALAPPDATA%\\RetLens)")
         self.a_setup = act("설치 도우미...", lambda: self.open_setup(), icon=QStyle.SP_DriveNetIcon,
-                           tip="Blender·GMT·Isaac Sim·SMPL-X가 이 PC에 있는지 보고, 없고 설치할 수 있을 때만 설치합니다")
+                           tip="Blender·GMT·SMPL-X가 이 PC에 있는지 보고, 없고 설치할 수 있을 때만 설치합니다")
         self.a_settings = act("환경 설정...", lambda: self.open_settings(), "Ctrl+,", QStyle.SP_FileDialogDetailedView,
-                              tip="Isaac Sim·Blender·SMPL-X 모델·모션 폴더·동영상 폴더 위치와 점검")
+                              tip="로봇 모델·Blender·SMPL-X 모델·모션 폴더·동영상 폴더 위치와 점검")
         self.a_about = act("정보", self._about)
         self.updates = update_ui.UpdateController(self)
         self.a_update = act("업데이트 확인...", lambda: self.updates.open_dialog(),
@@ -4380,6 +5241,8 @@ class EditorWindow(QMainWindow):
                            checkable=True, tip=f"{RETARGET_TIPS['swing']}. {RETARGET_NOTE}")
         self.a_self_collision = act("자기 관통 보정", lambda on: self.set_retarget(self_collision=on), checkable=True,
                                     tip=f"{RETARGET_TIPS['self_collision']}. {RETARGET_NOTE}")
+        self.a_optimize = act("품질 최적화", lambda on: self.set_retarget(optimize=on), checkable=True,
+                              tip=f"{RETARGET_TIPS['optimize']}. {RETARGET_NOTE}")
         self._sync_retarget()
 
         tb = QToolBar("도구 모음", self)
@@ -4393,7 +5256,8 @@ class EditorWindow(QMainWindow):
         self.m_recent = QMenu("최근 작업 세션", self)
         self.m_recent.aboutToShow.connect(lambda: self._fill_recent_menu(self.m_recent))
         for a in (self.a_open, self.a_batch, self.a_export, None, self.a_session_new, self.a_session_open, self.m_recent,
-                  self.a_session_save, self.a_session_save_as, None, self.a_save_as, self.a_save_all_as, self.a_video, self.a_video_dir,
+                  self.a_session_save, self.a_session_save_as, None, self.a_save_as, self.a_save_all_as, self.a_video,
+                  self.a_video_isaac, self.a_video_dir,
                   self.a_folders, None,
                   self.a_settings, self.a_setup, None, self.a_quit):
             m.addSeparator() if a is None else m.addMenu(a) if isinstance(a, QMenu) else m.addAction(a)
@@ -4422,6 +5286,7 @@ class EditorWindow(QMainWindow):
         m.addSection("새로 여는 모션에 적용")  # an open motion: 인스펙터 > 보정
         m.addAction(self.a_foot_flat)
         m.addAction(self.a_swing)
+        m.addAction(self.a_optimize)
         m.addAction(self.a_self_collision)
         m = mb.addMenu("물리(&S)")
         m.setToolTipsVisible(True)
@@ -4456,7 +5321,7 @@ class EditorWindow(QMainWindow):
         m.setToolTipsVisible(True)
         from .. import install
 
-        for a in (self.a_readme, self.a_labels, None, self.a_update, self.a_install, self.a_uninstall, None,
+        for a in (self.a_workflow, self.a_readme, self.a_labels, None, self.a_update, self.a_install, self.a_uninstall, None,
                   self.a_about):
             m.addSeparator() if a is None else m.addAction(a)
         self.a_install.setVisible(install.is_portable())
@@ -4536,6 +5401,8 @@ class EditorWindow(QMainWindow):
         """Saved 환경 설정 take effect now (scene folders, project panel, the status bar, 균형 제어)."""
         s = settings.load(reload=True)
         self.scene.apply_settings(s)
+        if not s.dev_isaac and self.scene.balance == "isaac":  # 개발용 turned off: back to the default
+            self.scene.set_balance("harness")
         self.project.reload()
         self._refresh_env()
         self._refresh_balance_entries()
@@ -4689,6 +5556,7 @@ class EditorWindow(QMainWindow):
         self.docks["inspector"].raise_()
         self.timeline.tracks.update()
         self.a_video.setEnabled(item is not None)
+        self.a_video_isaac.setEnabled(item is not None)
         self.a_remove.setEnabled(item is not None)
         self.a_remove.setText(f"선택한 모션 {len(self.selection)}개 제거" if len(self.selection) > 1 else "선택한 모션 제거")
         self.a_save_as.setText(f"선택한 모션 {len(self.selection)}개 다른 이름으로 저장..." if len(self.selection) > 1
@@ -4745,6 +5613,7 @@ class EditorWindow(QMainWindow):
             if b is None or b is a:
                 b = next((it for it in items if it is not a), None)
             sc.set_compare(on=True, ref=a, item=b)
+            self.compare_tabs.setCurrentWidget(self.compare_panel)
             self.docks["compare"].raise_()
         else:
             sc.set_compare(on=False)
@@ -5428,7 +6297,7 @@ class EditorWindow(QMainWindow):
         dialog starts at the current file, else the user's documents: a project's rules belong
         outside this repository (configs/ holds only the example)."""
         cur = autolabel.rules_file()
-        start = cur if cur else app_paths.documents_dir()
+        start = cur if cur and not autolabel.is_default(cur) else app_paths.documents_dir()
         path, _ = QFileDialog.getOpenFileName(self, f"자동 라벨 규칙 파일 (예시: {os.path.normpath(autolabel.EXAMPLE)})",
                                               start, "규칙 파일 (*.yaml *.yml *.json);;모든 파일 (*)")
         if not path:
@@ -5591,18 +6460,19 @@ class EditorWindow(QMainWindow):
         fn()
 
     # ---------------------------------------------------------------- 이 모션의 보정 (B1)
-    def retarget_item(self, item: Item, foot_flat: bool, swing_clearance_cm: float, self_collision: bool) -> None:
+    def retarget_item(self, item: Item, foot_flat: bool, swing_clearance_cm: float, self_collision: bool,
+                      optimize: bool = False) -> None:
         """다시 리타게팅 with these corrections in the background; the new motion takes the old one's place."""
         if item.handles.get("ui_busy"):
             return
         item.handles["ui_busy"] = True
         was_ref = self.analysis.ref_item() is item  # the 분석 tab's 기준 follows it to the new motion
-        self.status(f"{item.label}: 다시 리타게팅 중 ({retarget_text(foot_flat, swing_clearance_cm, self_collision)}; "
-                    "처음 쓰는 보정이면 수십 초)")
+        self.status(f"{item.label}: 다시 리타게팅 중 ({retarget_text(foot_flat, swing_clearance_cm, self_collision, optimize)}"
+                    "; 처음 쓰는 보정이면 수십 초)")
 
         def work():
             try:
-                new = self.scene.retarget_again(item, foot_flat, swing_clearance_cm, self_collision)
+                new = self.scene.retarget_again(item, foot_flat, swing_clearance_cm, self_collision, optimize)
                 done = lambda: (self.select(new), self._analysis_ref_follows(new, was_ref),  # noqa: E731
                                 self.status(f"{new.label}: 다시 리타게팅함 · 점수 {_score(item)} → {_score(new)}", 10000))
             except Exception as e:
@@ -5613,51 +6483,40 @@ class EditorWindow(QMainWindow):
         threading.Thread(target=work, daemon=True, name="retarget-again").start()
 
     def recommend_retarget(self, item: Item) -> None:
-        """추천 보정: the 8 combinations of corrections in the background, ranked by score; offers the best."""
-        if item.handles.get("ui_busy"):
+        """추천 보정 찾기: the 비교 tab's 보정 효과 page with this motion, measuring (every combination of corrections, the
+        motion change, physics) and picking the one to use; its result and 다시 리타게팅 are there."""
+        p = self.correction_panel
+        if not p.choose(item):
+            self.status(f"{item.label}: 리타게팅한 사람 모션이 아니라 추천 보정을 찾을 수 없습니다", 8000)
             return
-        item.handles["ui_busy"] = True
+        dock = self.docks["compare"]
+        dock.show()
+        dock.raise_()
+        self.compare_tabs.setCurrentWidget(p)
+        p.run([item])
 
-        def progress(done, total, text):
-            self.bridge.gui.emit(lambda: self.status(f"{item.label}: 추천 보정 찾는 중 {done}/{total}"
-                                                     + (f" ({text})" if text else "")))
-
-        def work():
-            try:
-                ranked = self.scene.recommend_retarget(item, progress)
-                done = lambda: self._offer_recommendation(item, ranked)  # noqa: E731
-            except Exception as e:
-                done = lambda e=e: self.status(f"{item.label}: 추천 보정을 찾지 못함 ({type(e).__name__}: {e})", 10000)  # noqa: E731
-            item.handles.pop("ui_busy", None)
-            self.bridge.gui.emit(done)
-
-        threading.Thread(target=work, daemon=True, name="recommend-retarget").start()
+    def fit_bottom(self, dock: QDockWidget, inner: QWidget, want: int, keep: float = 0.45) -> None:
+        """A bottom tab made tall enough for `inner` to be `want` high, as far as the 3D view keeps `keep` of the
+        window's height, and never below what the tab needs. A dock moved to another side or floating is left as it
+        is."""
+        if not dock.isVisible() or dock.isFloating() or self.dockWidgetArea(dock) != Qt.BottomDockWidgetArea:
+            return
+        room = self.centralWidget().height() - int(self.height() * keep)  # what the 3D view can give
+        new = max(dock.minimumSizeHint().height(), min(want + dock.height() - inner.height(), dock.height() + room))
+        if abs(new - dock.height()) < 4:
+            return
+        tl = self.docks["timeline"]
+        if tl is not dock and tl.isVisible() and not tl.isFloating() and \
+                self.dockWidgetArea(tl) == Qt.BottomDockWidgetArea:  # the timeline keeps its height
+            self.resizeDocks([tl, dock], [tl.height(), new], Qt.Vertical)
+        else:
+            self.resizeDocks([dock], [new], Qt.Vertical)
 
     def _analysis_ref_follows(self, new: Item, was_ref: bool) -> None:
         """다시 리타게팅 put new in the old motion's place: the 분석 tab's 기준 too, when it was the old one."""
         i = self.analysis.ref.findData(id(new))
         if was_ref and i >= 0 and self.analysis.ref.currentIndex() != i:
             self.analysis.ref.setCurrentIndex(i)
-
-    def _offer_recommendation(self, item: Item, ranked: list[dict]) -> None:
-        r = item.retarget
-        now = retarget_text(r.get("foot_flat", False), r.get("swing_clearance_cm", 0.0), r.get("self_collision", False))
-        best = ranked[0]
-        if best["score"] is None:  # no combination could be scored (no human limbs to compare with)
-            self.status(f"{item.label}: 리타게팅 점수를 잴 수 없는 모션이라 추천할 수 없습니다", 10000)
-            return
-        lines = "\n".join(f"{c['score']:.0f}점  {c['text']}" if c["score"] is not None else f"-  {c['text']}" for c in ranked)
-        box = QMessageBox(self)
-        box.setWindowTitle("추천 보정")
-        box.setText(f"{item.label}\n\n지금: {now} · {_score(item)}점\n"
-                    f"추천: {best['text']} · {best['score']:.0f}점\n\n보정 조합별 리타게팅 점수:\n{lines}")
-        apply = box.addButton("추천 보정으로 다시 리타게팅", QMessageBox.AcceptRole)
-        box.addButton("닫기", QMessageBox.RejectRole)
-        if best["text"] == now:
-            apply.setEnabled(False)
-        box.exec()
-        if box.clickedButton() is apply and item in self.scene.items:
-            self.retarget_item(item, best["foot_flat"], best["swing_clearance_cm"], best["self_collision"])
 
     def goto_problem(self, direction: int) -> None:
         """다음 / 이전 문제로: the selected motion's problems, or every visible motion's when none is selected."""
@@ -5862,7 +6721,7 @@ class EditorWindow(QMainWindow):
         box.setWindowTitle("Isaac Sim 라이선스 동의")
         box.setIcon(QMessageBox.Question)
         box.setTextFormat(Qt.RichText)
-        box.setText("물리 계산과 동영상 녹화는 PC에 설치된 NVIDIA Isaac Sim을 실행합니다.<br>"
+        box.setText("'보조 힘 (Isaac)' 물리 계산과 Isaac 녹화(개발용)는 PC에 설치된 NVIDIA Isaac Sim을 실행합니다.<br>"
                     f"계속하려면 <a href='{EULA_URL}'>NVIDIA Omniverse License Agreement</a>에 동의해야 합니다.<br><br>"
                     "동의하십니까? (한 번 동의하면 다시 묻지 않습니다)")
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
@@ -5893,10 +6752,8 @@ class EditorWindow(QMainWindow):
     def set_retarget(self, **kw) -> None:
         """리타게팅 menu: the scene's settings for the human motions opened next."""
         r = self.scene.set_retarget(**kw)
-        on = [name for name, yes in (("디딤발 평평", r["foot_flat"]),
-                                     (f"스윙 발 {r['swing_clearance_cm']:g} cm", r["swing_clearance_cm"] > 0),
-                                     ("자기 관통", r["self_collision"])) if yes]
-        self.status(f"리타게팅 보정: {', '.join(on) or '끔'}. {RETARGET_NOTE}", 10000)
+        text = retarget_text(*retarget_values(r))
+        self.status(f"리타게팅 보정: {'끔' if text == '보정 없음' else text}. {RETARGET_NOTE}", 10000)
 
     def _sync_retarget(self) -> None:
         """The 리타게팅 menu shows the scene's settings (the API can change them too)."""
@@ -5905,14 +6762,18 @@ class EditorWindow(QMainWindow):
             self._swing_cm = o.swing_clearance_cm
             self.a_swing.setText(f"스윙 발 보정 ({self._swing_cm:g} cm)")
         for a, on in ((self.a_foot_flat, o.foot_flat), (self.a_swing, o.swing_clearance_cm > 0),
-                      (self.a_self_collision, o.self_collision)):
+                      (self.a_self_collision, o.self_collision), (self.a_optimize, o.optimize)):
             if a.isChecked() != on:
                 a.blockSignals(True)
                 a.setChecked(on)
                 a.blockSignals(False)
 
     def _refresh_balance_entries(self) -> None:
-        """Labels and tips of the 균형 제어 menu: '(설치 필요)' on a mode that cannot run yet."""
+        """Labels and tips of the 균형 제어 menu: '(설치 필요)' on a mode that cannot run yet. Isaac (and the Isaac
+        recording) only with 환경 설정 > 개발용 on."""
+        dev = settings.load().dev_isaac
+        self.a_balance["isaac"].setVisible(dev)
+        self.a_video_isaac.setVisible(dev)
         for key, label in BALANCE.items():
             why = self.scene.balance_problem(key)
             tip = f"아직 쓸 수 없음: {why}" if why else BALANCE_TIPS[key]
@@ -5941,13 +6802,17 @@ class EditorWindow(QMainWindow):
             self.open_setup()
         return False
 
-    def save_video(self, item: Item | None) -> None:
-        if item is None or not self.need("isaac", "동영상 저장") or not self._ensure_eula():
+    def save_video(self, item: Item | None, engine: str = "mujoco") -> None:
+        """동영상 저장: drawn with MuJoCo; engine "isaac" records in Isaac Sim (개발용)."""
+        if item is None:
+            return
+        if engine == "isaac" and (not self.need("isaac", "Isaac 녹화 (개발용)") or not self._ensure_eula()):
             return
         try:
-            job = self.scene.save_video(item)
-        except Exception as e:  # Isaac Sim not found, the MuJoCo result not there yet
-            QMessageBox.warning(self, "동영상을 저장할 수 없습니다", f"{type(e).__name__}: {e}")
+            job = self.scene.save_video(item, engine)
+        except Exception as e:  # the physics result not there yet; Isaac: off or not found
+            QMessageBox.warning(self, "동영상을 저장할 수 없습니다", str(e) if isinstance(e, RuntimeError)
+                                else f"{type(e).__name__}: {e}")
             return
         self.status(f"동영상 {'대기열에 추가' if job.active else '이미 있음'}: {item.label}", 6000)
 
@@ -5955,6 +6820,15 @@ class EditorWindow(QMainWindow):
     def open_path(path: str | None) -> None:
         if path and os.path.exists(path):
             QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(path)))
+
+    def show_workflow(self) -> None:
+        """도움말 > 작업 흐름 (one window, brought up again when open)."""
+        dlg = getattr(self, "_workflow", None)
+        if dlg is None:
+            dlg = self._workflow = WorkflowDialog(self)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def open_doc(self, name: str) -> None:
         """도움말's documents. A built RetLens opens a copy in the user folder (docs\\<version>), not the one in its
@@ -6044,6 +6918,7 @@ class EditorWindow(QMainWindow):
         self.refresh_analysis()  # the inspector too
         self._refresh_status()
         self.compare_panel.refresh()
+        self.correction_panel.refresh()
         on = self.scene.compare_pair() is not None
         if self.a_compare.isChecked() != on:
             self.a_compare.blockSignals(True)
@@ -6080,7 +6955,7 @@ class EditorWindow(QMainWindow):
         self.a_physics.setToolTip(f"물리 모드 (P) · 균형 제어: {BALANCE.get(sc.balance, sc.balance)}. ▾에서 바꿉니다")
         for val, a in self.a_assist.items():
             a.setChecked(val == sc.assist)
-        self.m_assist.menuAction().setVisible(sc.balance == "isaac")  # Isaac's own setting
+        self.m_assist.menuAction().setVisible(sc.balance == "isaac" and settings.load().dev_isaac)  # Isaac's own
         for key, a in self.a_balance.items():
             a.setChecked(key == sc.balance)
         self._sync_retarget()
@@ -6093,6 +6968,7 @@ class EditorWindow(QMainWindow):
         self.refresh_analysis()
         self._refresh_status()
         self.compare_panel.refresh()
+        self.correction_panel.refresh()
         self.timeline.refresh()
 
     def _tick(self) -> None:
@@ -6578,8 +7454,9 @@ class EditorWindow(QMainWindow):
         from .. import __version__
 
         QMessageBox.about(self, APP_NAME, f"<b>{APP_NAME} {__version__}</b><br>{APP_TAGLINE}<br><br>"
-                                          f"씬: viser ({self.url})<br>물리: MuJoCo (기본), NVIDIA Isaac Sim (PhysX, 선택)<br>"
-                                          f"녹화: NVIDIA Isaac Sim<br>"
+                                          f"씬: viser ({self.url})<br>물리: MuJoCo<br>동영상: MuJoCo<br>"
+                                          + ("개발용: NVIDIA Isaac Sim (PhysX, 녹화)<br>" if settings.load().dev_isaac
+                                             else "") +
                                           f"균형 제어 (MuJoCo): GMT 추적 정책 (Apache-2.0, 공개 모델은 연구용)<br><br>"
                                           f"<b>파일 위치</b><table>{where}</table>")
 
@@ -6776,7 +7653,8 @@ def run(argv=None) -> int:
     win._session_clean = win._fp()  # an empty untitled window is not "changed"
     win._new_work()
     win.open_startup(args.inputs, options=bool(args.physics or args.foot_flat or args.swing_clearance
-                                               or args.self_collision or args.body_mesh), resume=args.resume_autosave)
+                                               or args.self_collision or getattr(args, "optimize", False)
+                                               or args.body_mesh), resume=args.resume_autosave)
     win.view.loadFinished.connect(lambda ok: scene.log(
         f"scene view {'loaded' if ok else 'FAILED to load'}: {win.view.url().toString()}"))
     if args.quit_after > 0:

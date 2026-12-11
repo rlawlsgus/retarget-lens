@@ -50,7 +50,7 @@ def test_cut_spans_follow_the_options():
     only = dataset.cut_spans(10.0, dataset.CutOptions(qc=False, kinds=("slip",), falls=False), qc_bad=[(0.0, 0.1)],
                              problems=probs, falls=[5.0])
     assert only == [(1.0, 1.5, "slip")]
-    assert "바닥 관통" in dataset.CutOptions().describe() and "자기 충돌" not in dataset.CutOptions().describe()
+    assert "바닥 뚫림" in dataset.CutOptions().describe() and "몸 겹침" not in dataset.CutOptions().describe()
 
 
 def test_labels_are_cut_and_moved():
@@ -246,7 +246,7 @@ def test_pieces_get_the_balance_check(tmp_path, monkeypatch):
     monkeypatch.setattr(compare, "CACHE", str(tmp_path / "retarget"))  # not the user's retarget cache
     runner = batch.Batch(batch.BatchOptions(), cache_dir=str(tmp_path / "batch"))
     assert runner.process(CMU_143_11)["qc"] == "WARN"
-    for opts in (dataset.ExportOptions(cut=dataset.CutOptions(), qc="PASS"),
+    for opts in (dataset.ExportOptions(cut=dataset.CutOptions(kinds=()), qc="PASS"),  # QC frames only
                  dataset.ExportOptions(range_s=(0.0, 10.0), qc="PASS")):
         m = dataset.Exporter(batch.BatchOptions(), opts, str(tmp_path / "out"), runner=runner).run([CMU_143_11])
         assert m["clips"] == [] and any("CoM outside the feet" in e["reason"] for e in m["excluded"])

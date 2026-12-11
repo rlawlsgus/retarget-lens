@@ -16,6 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWebEngineWidgets")
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QSettings, Qt  # noqa: E402
+from PySide6.QtGui import QColor  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDialog, QMainWindow, QMenu, QWidget  # noqa: E402
 
@@ -619,6 +620,250 @@ def test_ranges_selected_saves_dataset_rows_and_documents(tmp_path, monkeypatch)
         win.open_doc("manual.md")
         from retlens import __version__
         assert shown == [str(user / "docs" / __version__ / "manual.md")] and (user / "docs" / __version__ / "images" / "a.png").is_file()
+    finally:
+        if win is not None:
+            win.hide()
+            win.deleteLater()
+            QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            APP.processEvents()
+        sc.runner.shutdown()
+        server.stop()
+
+
+def test_settings_dialog_picks_the_rule_file(tmp_path, monkeypatch):
+    """환경 설정 has the 자동 라벨 rule file (the setting 인스펙터 > 라벨 > 규칙 파일... picks): checked as it is
+    typed, saved with 저장, empty = none. Isaac Sim shows only with 개발용 on."""
+    import viser
+
+    from retlens import settings
+    from retlens.app import editor
+    from retlens.app import scene as scmod
+
+    user = tmp_path / "user"
+    user.mkdir()
+    (user / "settings.json").write_text(json.dumps({"api_enabled": False}), encoding="utf-8")  # no local API here
+    monkeypatch.setenv("RETLENS_USER_DIR", str(user))
+    monkeypatch.delenv("RETLENS_LABEL_RULES", raising=False)
+    monkeypatch.setattr(editor, "app_settings", lambda: QSettings(str(tmp_path / "layout.ini"), QSettings.IniFormat))
+    settings.load(reload=True)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = viser.ViserServer(host="127.0.0.1", port=port, verbose=False)
+    sc = scmod.MotionScene(server, scmod.load_robot_urdf(DEFAULT_URDF, 0.02, log=lambda *_: None),
+                           scmod.SceneOptions(video_dir=str(tmp_path / "videos")), log=lambda *_: None)
+    win = dlg = None
+    try:
+        win = editor.EditorWindow(sc, f"http://127.0.0.1:{port}")
+        win.auto_setup = False
+        APP.processEvents()  # the window's start-up check runs while it is there
+        dlg = editor.SettingsDialog(win)
+        field, status = dlg.edits["label_rules"], dlg.status["label_rules"]
+        assert field.text() == "" and status.text() == "" and "모션 라벨러" in field.placeholderText()  # the default
+        field.setText(str(tmp_path / "gone.yaml"))
+        dlg.refresh()
+        assert "파일이 없습니다" in status.text()
+        rules = tmp_path / "mine.rules.yaml"
+        rules.write_text("name: t\ntracks:\n  - track: 동작\n    rules:\n      - {label: 서기}\n", encoding="utf-8")
+        field.setText(f'"{rules}"')  # pasted with quotes, as Explorer's 경로 복사 gives it
+        dlg.refresh()
+        assert "없습니다" not in status.text() and "쓸 수 없는" not in status.text()
+        dlg.accept()
+        assert settings.load(reload=True).label_rules == str(rules)
+        dlg = editor.SettingsDialog(win)  # what was picked in the inspector shows here
+        assert dlg.edits["label_rules"].text() == str(rules)
+        dlg.edits["label_rules"].setText("")
+        dlg.accept()
+        assert settings.load(reload=True).label_rules == ""
+        # Isaac Sim is a developer option: its rows, its 균형 제어 entry and its recording show only when it is on
+        dlg = editor.SettingsDialog(win)
+        assert dlg.row_widgets["isaac"][1].isHidden() and dlg.row_widgets["robot_usd"][1].isHidden()
+        assert not win.a_balance["isaac"].isVisible() and not win.a_video_isaac.isVisible()
+        dlg.dev_isaac.setChecked(True)
+        assert not dlg.row_widgets["isaac"][1].isHidden()
+        dlg.accept()
+        assert settings.load(reload=True).dev_isaac
+        assert win.a_balance["isaac"].isVisible() and win.a_video_isaac.isVisible()
+        sc.balance = "isaac"
+        dlg = editor.SettingsDialog(win)
+        dlg.dev_isaac.setChecked(False)
+        dlg.accept()  # turned off: no Isaac mode left on
+        assert sc.balance == "harness" and not win.a_balance["isaac"].isVisible()
+    finally:
+        for w in (dlg, win):
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        APP.processEvents()
+        sc.runner.shutdown()
+        server.stop()
+        settings.load(reload=True)
+
+
+def test_compare_tab_correction_effect(tmp_path, monkeypatch):
+    """비교 > 보정 효과: only human motions in its list; a run in the background fills the headline (무결함 프레임
+    before → after), the table above (a motion a row: its 추천, before → after, what is left, 보조 힘) and below it
+    the chosen motion's settings (★ 추천 first, then the most 무결함 프레임; (지금), (제외)); headers say which way is
+    better; 이 보정으로 바꾸기 puts the chosen row's corrections (its swing height) on the motion, 모두 추천으로
+    바꾸기 each motion's own; motions measured one by one add up, a closed one leaves."""
+    import time
+
+    import viser
+    from PySide6.QtWidgets import QApplication as _App
+
+    from retlens import correction_effect as ce
+    from retlens.app import editor
+    from retlens.app import scene as scmod
+    from retlens.synthetic import walking_bvh_text
+
+    user = tmp_path / "user"
+    user.mkdir()
+    (user / "settings.json").write_text(json.dumps({"api_enabled": False}), encoding="utf-8")
+    monkeypatch.setenv("RETLENS_USER_DIR", str(user))
+    monkeypatch.setattr(editor, "app_settings", lambda: QSettings(str(tmp_path / "layout.ini"), QSettings.IniFormat))
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = viser.ViserServer(host="127.0.0.1", port=port, verbose=False)
+    sc = scmod.MotionScene(server, scmod.load_robot_urdf(DEFAULT_URDF, 0.02, log=lambda *_: None),
+                           scmod.SceneOptions(video_dir=str(tmp_path / "videos")), log=lambda *_: None)
+    win = None
+    try:
+        win = editor.EditorWindow(sc, f"http://127.0.0.1:{port}")
+        win.auto_setup = False
+        win.show()
+        bvh = tmp_path / "walk.bvh"
+        bvh.write_text(walking_bvh_text(seconds=2.0))
+        human, _robot = sc.add(str(bvh)), sc.add(SAMPLE)
+        p = win.correction_panel
+        assert [win.compare_tabs.tabText(i) for i in range(win.compare_tabs.count())] == ["겹쳐 비교", "보정 효과"]
+        p.refresh()
+        assert [p.which.itemText(i) for i in range(p.which.count())] == [human.label]  # the robot motion is not
+        asked = []
+
+        def result(labels, controllers):
+            from retlens import data_quality as dq
+
+            def q(good, sink=0.0):
+                return {dq.GOOD: good, **{k: 0.0 for k in dq.KEYS.values()}, dq.KEYS["penetration"]: sink}
+
+            rows, picks = [], {}
+            for label in labels:
+                mine = [{"motion": label, "setting": "none", "frames": 60, **q(60.0, 12.0), "reach_pct": 80.0,
+                         "corrections": [False, 0.0, False, False], "text": "보정 없음"},
+                        {"motion": label, "setting": "swing", "frames": 60, **q(70.0),
+                         "corrections": [False, 1.0, False, False], "text": "스윙 발 1 cm"},
+                        {"motion": label, "setting": "optimize", "frames": 60, **q(75.0), "reach_pct": 60.0,
+                         "corrections": [False, 0.0, False, True], "text": "품질 최적화"}]
+                for r in mine[1:]:
+                    r["excluded"] = ce.excluded_why(r, mine[0])
+                picked = picks[label] = ce.pick(mine)
+                for r in mine:
+                    r["picked"] = r["setting"] == picked["setting"]
+                if controllers:
+                    mine[0].update(harness_pct=30.0, harness_falls=1, harness_fall_notes=["1.0초: 발끝 걸림"])
+                    mine[1].update(harness_pct=10.0, harness_falls=0, harness_fall_notes=[])
+                rows += mine + [dict(mine[1], setting=ce.PICK, picked_setting="swing")]
+            summary, keys = ce.summarize(rows), ce.physics_keys(controllers)
+            return {"rows": rows, "summary": summary, "keys": keys, "picks": picks,
+                    "sentences": ce.explain(rows, picks, summary, keys), "controllers": controllers,
+                    "settings": ["none", "swing", "optimize"], "unavailable": {}, "skipped": [], "cancelled": False}
+
+        def run(items, controllers=None, progress=None, cancel=None):
+            asked.append(([it.label for it in items], controllers))
+            progress(0, 2, "walk")
+            return result([it.label for it in items], controllers)
+
+        def wait():
+            end = time.time() + 20
+            while p._running and time.time() < end:
+                _App.processEvents()
+                time.sleep(0.01)
+
+        monkeypatch.setattr(sc, "correction_effect", run)
+        p.physics.setChecked(True)
+        phys = p.physics.isEnabled()  # 부가 physics: only where MuJoCo can run
+        win.recommend_retarget(human)  # the motion panel's 추천 보정 찾기: this tab, this motion
+        assert win.compare_tabs.currentWidget() is p
+        wait()
+        assert asked == [([human.label], ["harness"] if phys else [])] and not p._running
+        # above: a motion a row, its 추천 with its swing height, 무결함 프레임 before → after, what is left
+        heads = [p.motions.horizontalHeaderItem(c).text() for c in range(p.motions.columnCount())]
+        assert heads == ["모션", "추천 보정", "무결함 프레임 ↑", "남은 문제 ↓"]  # 보조 힘 only on the right
+        assert p.motions.rowCount() == 1 and p.motions.item(0, 0).text() == human.label
+        assert p.motions.item(0, 1).text() == "스윙 발 1 cm" and p.motions.item(0, 2).text() == "60% → 70%"
+        assert p.motions.item(0, 3).text() == "없음"
+        assert p.headline.text() == "무결함 프레임 60% → 70%"
+        # below: that motion's settings, ★ 추천 first, then the most 무결함 프레임
+        assert p.title.text() == f"{human.label}의 보정별 결과"
+        names = [p.table.item(r, 0).data(Qt.UserRole) for r in range(p.table.rowCount())]
+        assert names == ["swing", "optimize", "none"]
+        heads = [p.table.horizontalHeaderItem(c).text() for c in range(p.table.columnCount())]
+        assert heads == ["보정", "무결함 프레임 ↑"] + (["보조 힘 ↓"] if phys else []) + ["고친 문제", "생긴 문제"]
+        assert p.table.item(0, 0).text() == "★ 스윙 발 1 cm" and p.table.item(1, 0).text().endswith("품질 최적화  (제외)")
+        assert p.table.item(2, 0).text().endswith("보정 없음  (지금)")
+        assert p.split.orientation() == Qt.Horizontal  # side by side: the tab needs half the height
+        win.resize(1600, 960)
+        dock = win.docks["compare"]
+        win.resizeDocks([dock], [700], Qt.Vertical)  # stretched over the 3D view, then 추천 보정 찾기 sizes it
+        _App.processEvents()
+        assert win.centralWidget().height() < 960 * p.FIT_KEEP
+        p._fit()
+        _App.processEvents()
+        assert win.centralWidget().height() >= 960 * p.FIT_KEEP - 8 and dock.height() >= dock.minimumSizeHint().height()
+        assert "물체 닿음 재현 80% → 60%" in p.table.item(1, 0).toolTip()
+        cell = p.table.item(0, 1)
+        assert cell.text() == "70% (+10)" and cell.foreground().color().green() > cell.foreground().color().red()
+        assert p.table.item(0, 3 if phys else 2).text() == "바닥 뚫림 12% → 0%"
+        if phys:  # 보조 힘 of 보정 없음 and 추천: fewer falls green, when and why in the tooltip; for reference only
+            cell = p.table.item(0, 2)
+            assert cell.text() == "체중 10%" and cell.foreground().color() == QColor(90, 190, 110)
+            assert cell.toolTip() == "보정 없음: 1.0초: 발끝 걸림\n이 보정: 넘어지지 않음"
+            assert p.table.item(2, 2).text() == "체중 30% · 넘어짐 1" and p.table.item(2, 2).toolTip() == "1.0초: 발끝 걸림"
+            assert p.note.isVisibleTo(p) and p.note.text().endswith(p.PHYS_NOTE)
+        assert names[p.table.selectionModel().selectedRows()[0].row()] == "swing"  # the pick, chosen
+        assert p.apply.isEnabled() and p.apply.text() == "이 보정으로 바꾸기" and p.preview.isEnabled()
+        assert p.apply_all.isEnabled() and p.apply_all.text() == "모두 추천으로 바꾸기 (1개)"
+        p.table.selectRow(2)
+        assert not p.apply.isEnabled() and not p.preview.isEnabled()  # the motion is 보정 없음 already
+        p.table.selectRow(1)
+        assert p.apply.isEnabled()
+        opened, real_add = [], sc.add
+        monkeypatch.setattr(sc, "add", lambda path, retarget=None: opened.append((path, retarget)) or human)
+        monkeypatch.setattr(win, "start_compare", lambda **kw: opened.append(kw))
+        p.preview.click()  # 겹쳐 보기: the setting opened next to the motion, overlay on
+        end = time.time() + 20
+        while len(opened) < 2 and time.time() < end:
+            _App.processEvents()
+            time.sleep(0.01)
+        assert opened[0] == (human.source, {"smooth_hz": human.retarget["smooth_hz"], "foot_flat": False,
+                                            "swing_clearance_cm": 0.0, "self_collision": False, "optimize": True})
+        assert opened[1] == {"ref": human, "item": human}
+        p.table.selectRow(0)
+        got = []
+        monkeypatch.setattr(win, "retarget_item", lambda item, *c: got.append((item, *c)))
+        p.apply.click()
+        assert got == [(human, False, 1.0, False, False)]
+
+        monkeypatch.setattr(sc, "add", real_add)
+        bvh2 = tmp_path / "run.bvh"
+        bvh2.write_text(walking_bvh_text(seconds=1.5))
+        other = sc.add(str(bvh2))
+        p.refresh()
+        p._show(result([other.label], []), [other])  # measured on its own: added to the first, not instead
+        assert [p.motions.item(r, 0).text() for r in range(p.motions.rowCount())] == [human.label, other.label]
+        assert p.motions.columnCount() == 4 and not p.note.text().endswith(p.PHYS_NOTE)  # no 보조 힘 measured
+        assert p._motion() == other.label and p.title.text() == f"{other.label}의 보정별 결과"
+        assert p.headline.text() == "무결함 프레임 60% → 70% (모션 2개)"
+        assert p.apply_all.text() == "모두 추천으로 바꾸기 (2개)"
+        got = []
+        monkeypatch.setattr(win, "retarget_item", lambda item, *c: got.append((item, *c)))
+        p.apply_all.click()
+        assert got == [(human, False, 1.0, False, False), (other, False, 1.0, False, False)]
+        sc.remove(other)
+        p.refresh()  # a motion closed leaves the table
+        assert p.motions.rowCount() == 1 and p.headline.text().startswith("무결함 프레임 60% → 70%")
     finally:
         if win is not None:
             win.hide()

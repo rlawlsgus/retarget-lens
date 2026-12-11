@@ -190,15 +190,25 @@ def slowest_sole_speed(points: np.ndarray, fps: float) -> np.ndarray:
     return np.concatenate([s[:1], s])
 
 
-def floor_track(sole: np.ndarray, speed: np.ndarray, fps: float, still: float = SLIDE_SPEED) -> np.ndarray:
+def floor_track(sole: np.ndarray, speed: np.ndarray, fps: float, still: float = SLIDE_SPEED,
+                near: float | None = None) -> np.ndarray:
     """(T,) floor height under the robot through a clip: the lower of the feet standing
     still (slowest sole point below ``still`` m/s), interpolated between such frames and
     median-filtered over ~0.3 s. Retargets drift (CMU 02_01's floor rises ~4 cm), so a
-    single clip-wide floor level misjudges how close a moving foot comes to it."""
-    from scipy.ndimage import median_filter
+    single clip-wide floor level misjudges how close a moving foot comes to it.
+
+    near (m): a still foot is taken for the floor only this close to where the lower foot usually is
+    within 1 s either side (its 20th percentile: a toe dipping under the floor at toe-off, as in
+    the HF FBX of CMU 02_01, does not pull it down). A foot held still in the air (a dance pose,
+    the top of a jump) is not the floor: without it CMU 05_20's floor rose 12 cm under a held-up
+    foot and 60 cm in a jump."""
+    from scipy.ndimage import median_filter, percentile_filter
 
     T = len(sole)
     standing = speed < still
+    if near is not None and T:
+        low = percentile_filter(sole.min(1), 20, size=max(3, int(2.0 * fps) | 1), mode="nearest")
+        standing &= sole <= low[:, None] + near
     ts = np.flatnonzero(standing.any(1))
     if not len(ts):
         return np.full(T, float(np.percentile(sole, 5)))
@@ -258,6 +268,7 @@ def foot_metrics(m: RobotMotion, fk: FootKinematics) -> dict:
         "no_support_pct": 100 * bs["support_phase_ratio"]["none"],
         "_flat": r["flat"],
         "_sole": r["sole"],
+        "_sole_speed": speed,
         "_balance": bal,
         "_static_unbalanced": static,
         # per frame, for the timeline (retlens.problems)

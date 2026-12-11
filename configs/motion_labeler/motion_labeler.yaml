@@ -1,0 +1,27 @@
+# 기본 자동 라벨: 모션 라벨러 (retlens.motion_labeler). 환경 설정의 자동 라벨 규칙 파일이 비어 있으면 이 파일을 쓴다.
+# 계산은 옆의 motion_labeler.py가 부르는 retlens.motion_labeler가 한다. tracks에는 라벨 정의만 적는다
+# (라벨을 고칠 때 고르는 이름과 색). 형식: retlens/autolabel/rules.py 머리말의 labeler 항목.
+name: 모션 라벨러
+labeler: {file: motion_labeler.py, function: label}
+tracks:
+  - track: 단계
+    labels:
+      - {label: 대기, color: "#2a78d6"}
+      - {label: 이동, color: "#eb6834"}
+      - {label: 집기, color: "#1baf7a"}
+      - {label: 운반, color: "#eda100"}
+      - {label: 놓기, color: "#e87ba4"}
+      - {label: 밀고 끌기, color: "#6250d6"}
+      - {label: 조작, color: "#008300"}
+  - {track: 이동, labels: [서 있음, 걷기, 제자리 돌기, 발 옮기기, 기타]}
+  - {track: 자세, labels: [서기, 앉기, 쪼그림, 무릎 꿇음, 눕기, 낮추기, 높이기, 기타]}
+  - track: 굽힘
+    labels: [{label: U, name: 몸통 굽힘 0~20°}, {label: BF, name: 몸통 굽힘 20~60°}, {label: BS, name: 몸통 굽힘 60° 초과}]
+  - {track: 왼손, labels: [휴지, 작업, 집기, 운반, 놓기, 밀고 끌기, 열기, 닫기]}
+  - {track: 오른손, labels: [휴지, 작업, 집기, 운반, 놓기, 밀고 끌기, 열기, 닫기]}
+  - track: 왼손 높이
+    labels: [보통, {label: OS, name: 팔꿈치가 어깨 높이 이상}, {label: OH, name: 손목이 머리 위}]
+  - track: 오른손 높이
+    labels: [보통, {label: OS, name: 팔꿈치가 어깨 높이 이상}, {label: OH, name: 손목이 머리 위}]
+  - {track: 발 지지, labels: [양발, 왼발, 오른발, 없음]}
+  - {track: 물체 사건, labels: [들림, 놓임]}

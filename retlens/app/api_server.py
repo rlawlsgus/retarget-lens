@@ -7,11 +7,13 @@
     POST /api/open      {"paths": [..]}                      load (retarget when needed), shown in the window; all
                                                              checked first (404 / 422: nothing opened), then
                                                              "failed": the ones that did not load (error if none did)
-    POST /api/retarget  {"foot_flat"?, "swing_clearance_cm"?, "self_collision"?}   리타게팅 보정 for the human motions opened
-                                                             next (open ones keep theirs: reopen to compare)
+    POST /api/retarget  {"foot_flat"?, "swing_clearance_cm"?, "self_collision"?, "optimize"?}   리타게팅 보정 for the
+                                                             human motions opened next (open ones keep theirs:
+                                                             reopen to compare)
                         {"id", corrections...}  this motion retargeted again with them (the others: its own), in
-                                                its place; {"id", "recommend": true}: the 8 combinations ranked by
-                                                리타게팅 점수 (slow the first time: 8 retargets)
+                                                its place; {"id", "recommend": true, "controllers"?}: 추천 보정
+                                                (the combinations' 무결함 프레임 and problems, 스윙 발 at the height that
+                                                suits it; the pick and its "corrections"; 부가 physics)
     POST /api/remove    {"id": .., "discard_edits"?}   409 when its labels have unsaved edits, unless discard_edits
     GET  /api/motion?id=..              one motion: QC, metrics, C3D QC, physics state
     POST /api/item      {"id", "visible"?, "offset_s"?, "show_human"?}
@@ -56,10 +58,10 @@
     POST /api/compare   {"a", "b", "heading"?, "tol_cm"?} / {"on": false}   겹쳐 비교 (+ its numbers, and offsets_s:
                                                                          the two motions' time offsets)
     POST /api/physics   {"on", "assist"?, "balance"?}       물리 모드; balance harness | pd | gmt (MuJoCo: pelvis
-                                                             harness / no controller / GMT) | isaac (Isaac's harness,
-                                                             x assist; needs the EULA accepted in the window)
-    POST /api/video     {"id"}          동영상 저장 (queued; see /api/jobs)
-    GET  /api/jobs                      physics (Isaac, MuJoCo) and video jobs
+                                                             harness / no controller / GMT) | isaac (개발용: Isaac's
+                                                             harness x assist; 환경 설정 > 개발용 on, EULA accepted)
+    POST /api/video     {"id", "engine"?}   동영상 저장 (queued; see /api/jobs): engine mujoco (default) | isaac (개발용)
+    GET  /api/jobs                      physics (MuJoCo, Isaac) and video jobs
     POST /api/camera    {"fit": true}   카메라 맞추기
     POST /api/screenshot {"path"?}      a PNG of the window (default in the user's logs folder)
 
@@ -311,20 +313,30 @@ class ApiBackend:
     def retarget(self, q: dict) -> dict:
         # all checked before any is applied: a refused request leaves the corrections as they were
         ff, scol, recommend = _flag(q, "foot_flat"), _flag(q, "self_collision"), _flag(q, "recommend", False)
+        opt = _flag(q, "optimize")
         swing = _num(q, "swing_clearance_cm", None, 0.0, SWING_MAX_CM)  # 0: off
         if q.get("id") is not None:  # this motion only: again with other corrections, or the ranking of them all
             item = self._item(q["id"])
             try:
-                if recommend:
-                    return {"id": item.label, "score": item.metrics.get("retarget_score"),
-                            "ranking": self.scene.recommend_retarget(item)}
-                new = self.scene.retarget_again(item, foot_flat=ff, swing_clearance_cm=swing, self_collision=scol)
+                if recommend:  # 추천 보정 (retlens.correction_effect): every combination's 데이터 품질, the pick
+                    ctrl = q.get("controllers")
+                    if ctrl is not None and (not isinstance(ctrl, list) or not all(isinstance(c, str) for c in ctrl)):
+                        raise ValueError("controllers: a list of names (harness, gmt, pd; [] = no physics)")
+                    res = self.scene.correction_effect([item], controllers=ctrl)
+                    rows = [{k: v for k, v in r.items() if k not in ("motion", "source")} for r in res["rows"]
+                            if r["setting"] != "pick"]
+                    return {"id": item.label, "recommended": res["picks"].get(item.label), "settings": rows,
+                            "sentences": res["sentences"], "unavailable": res["unavailable"]}
+                new = self.scene.retarget_again(item, foot_flat=ff, swing_clearance_cm=swing, self_collision=scol,
+                                                optimize=opt)
             except (TypeError, ValueError) as e:
                 raise ApiError(str(e), 422) from None
             return {"id": new.label, "retarget": new.retarget, "score_before": item.metrics.get("retarget_score"),
-                    "score": new.metrics.get("retarget_score")}
+                    "score": new.metrics.get("retarget_score"),
+                    "good_frames_before_pct": item.metrics.get("good_frames_pct"),
+                    "good_frames_pct": new.metrics.get("good_frames_pct")}
         try:
-            r = self.scene.set_retarget(foot_flat=ff, swing_clearance_cm=swing, self_collision=scol)
+            r = self.scene.set_retarget(foot_flat=ff, swing_clearance_cm=swing, self_collision=scol, optimize=opt)
         except (TypeError, ValueError) as e:
             raise ApiError(str(e)) from None
         return {"retarget": r, "note": "applies to the human motions opened next; open ones keep theirs"}
@@ -516,7 +528,7 @@ class ApiBackend:
         return {"labels": sc.label_catalog(), "playing": sc.playlist_state(), "time_s": sc.t}
 
     def batch(self, q: dict) -> dict:
-        """데이터셋 일괄 처리 in the window's 데이터셋 tab: {"folders", "physics"?, "auto_labels"?} starts it (the
+        """데이터셋 일괄 처리 in the window's 데이터셋 tab: {"folders", "physics"?, "auto_labels"?, "auto_correct"?} starts it (the
         tab's folders replaced), {"stop": true} stops it after the current motion; GET: its rows so far."""
         if self.window is None:
             raise ApiError("일괄 처리 needs the RetLens window (retlens-cli batch runs it without one)", 409)
@@ -527,6 +539,7 @@ class ApiBackend:
             panel.add_folders(folders)
             panel.physics.setChecked(physics)
             panel.auto.setChecked(auto)
+            panel.correct.setChecked(correct)
             self.window.docks["dataset"].show()
             self.window.docks["dataset"].raise_()
             panel.run()
@@ -537,6 +550,7 @@ class ApiBackend:
             # one string is one folder, not a list of its letters (a path's backslash alone is the drive's root)
             folders = _path_list(q["folders"], "folders")
             physics, auto = _flag(q, "physics", False), _flag(q, "auto_labels", False)
+            correct = _flag(q, "auto_correct", False)
             missing = [f for f in folders if not os.path.exists(f)]
             if missing:
                 raise ApiError(f"no such folder or file: {', '.join(missing)}", 404)
@@ -679,12 +693,16 @@ class ApiBackend:
                 "motions": {it.label: self.scene.job_text(it) for it in list(self.scene.items)}}
 
     def video(self, q: dict) -> dict:
-        self._eula()
+        engine = q.get("engine", "mujoco")
+        if engine not in ("mujoco", "isaac"):
+            raise ApiError("engine must be mujoco or isaac")
         item = self._item(q.get("id"))
+        if engine == "isaac":
+            self._eula()
         try:
-            job = self.scene.save_video(item)
-        except Exception as e:  # Isaac Sim not found
-            raise ApiError(f"{type(e).__name__}: {e}", 409) from None
+            job = self.scene.save_video(item, engine)
+        except Exception as e:  # the physics result not there yet; Isaac: off (개발용) or not found
+            raise ApiError(str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}", 409) from None
         return {"id": item.label, "state": job.state, "video": job.result, "note": "poll GET /api/jobs"}
 
     def jobs(self, q: dict) -> dict:

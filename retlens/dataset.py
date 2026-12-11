@@ -683,7 +683,8 @@ class Exporter:
             "fps": rates[0] if len(rates) == 1 else rates or None,  # a list when the motions differ
             "csv_fps": CSV_FPS if "csv" in o.formats else None,  # the csv files' own rate, whatever the motions'
             "retarget": {"smooth_hz": b.smooth, "fps": b.fps, "foot_flat": b.foot_flat,
-                         "swing_clearance_cm": b.swing_clearance_cm, "self_collision": b.self_collision},
+                         "swing_clearance_cm": b.swing_clearance_cm, "self_collision": b.self_collision,
+                         "optimize": b.optimize},
             "physics": b.physics, "label_rules": b.rules,
             "criteria": {"qc": o.qc, "min_score": o.min_score, "allow_falls": o.allow_falls},
             "cut": asdict(o.cut) if o.cut is not None else None,

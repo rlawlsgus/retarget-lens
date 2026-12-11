@@ -7,8 +7,9 @@ body.py takes the joints and body sizes from the motion, signals.py turns them i
 signals and segment.py into movement tracks (이동, 자세, 손, 양손, ...); rules.py names the
 frames with a rule file's labels. The result is a motion_labels.MotionLabels, drawn on the
 timeline like labels read from a file. Which rule file: the 자동 라벨 규칙 setting
-(Settings.label_rules), else $RETLENS_LABEL_RULES; RetLens ships only an example
-(configs/label_rules_example.yaml).
+(Settings.label_rules), else $RETLENS_LABEL_RULES, else the bundled 모션 라벨러 (DEFAULT:
+configs/motion_labeler/, code in retlens.motion_labeler). configs/label_rules_example.yaml is an
+example of a rule file of one's own.
 
 A rule file with a labeler (rules.py notes) hands the motion to a project's own function instead:
 RetLens loads the motion, calls the function and shows, edits, saves and exports what it returns like
@@ -38,13 +39,20 @@ STAMP_MAX_FILES = 5000  # files of a labeler's folder in its stamp (a folder bey
 
 ENV = "RETLENS_LABEL_RULES"
 EXAMPLE = paths.resource("configs", "label_rules_example.yaml")
+DEFAULT = paths.resource("configs", "motion_labeler", "motion_labeler.yaml")  # the bundled labeler (retlens.motion_labeler)
 
 
 def rules_file() -> str:
-    """The rule file to use: the setting, else the environment variable ('' when neither is set)."""
+    """The rule file to use: the setting, else the environment variable, else the bundled labeler ('' when it
+    is missing too)."""
     from .. import settings
 
-    return settings.load().label_rules or os.environ.get(ENV, "")
+    return settings.load().label_rules or os.environ.get(ENV, "") or (DEFAULT if os.path.isfile(DEFAULT) else "")
+
+
+def is_default(path: str) -> bool:
+    """Whether the rule file is the bundled labeler's."""
+    return bool(path) and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(DEFAULT))
 
 
 def check_rules(rule_file: str | dict) -> dict:
@@ -110,15 +118,25 @@ def _where(e: BaseException, file: str) -> str:
 def rules_stamp(path: str) -> list:
     """What labels by this rule file depend on, for caches: the file (path, modified time), and for a labeler
     file a digest of every file in the labeler's folder and below (path, size, modified time; __pycache__ and
-    hidden folders left out), so editing its code or data labels again."""
+    hidden folders left out), so editing its code or data labels again. The bundled labeler's code is part of
+    RetLens (retlens.motion_labeler), outside that folder: its stamp also has the version and that package's files."""
     out = [os.path.abspath(path), os.path.getmtime(path)]
+    if is_default(path):
+        from .. import motion_labeler
+
+        out += [__version__, _folder_digest(os.path.dirname(motion_labeler.__file__))]
     try:
         rs = rules.load(path)
     except (OSError, ValueError):
         return out
     if not rs.get("labeler"):
         return out
-    folder = os.path.dirname(rs["labeler"]["file"])
+    return out + [_folder_digest(os.path.dirname(rs["labeler"]["file"]))]
+
+
+def _folder_digest(folder: str) -> str:
+    """sha1 of every file's (path, size, modified time) in the folder and below (__pycache__ and hidden folders
+    left out; at most STAMP_MAX_FILES); a folder that is not there (a frozen program's package): of nothing."""
     items = []
     for root, dirs, files in os.walk(folder):
         dirs[:] = sorted(d for d in dirs if d != "__pycache__" and not d.startswith("."))
@@ -133,7 +151,7 @@ def rules_stamp(path: str) -> list:
                 break
         if len(items) >= STAMP_MAX_FILES:
             break
-    return out + [hashlib.sha1("\n".join(items).encode("utf-8")).hexdigest()]
+    return hashlib.sha1("\n".join(items).encode("utf-8")).hexdigest()
 
 
 def _label_by_labeler(human, rs: dict, path: str, stem: str, duration: float | None) -> motion_labels.MotionLabels:

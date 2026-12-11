@@ -79,19 +79,35 @@ def test_folders_and_check(user):
     assert libs.count(os.path.abspath(extra)) == 1 and len(libs) == len(paths.library_roots()) + 1
     assert settings.video_dir(s) == str(user / "a" / "b")
     assert settings._writable(str(user / "a" / "b")) and not os.path.exists(user / "a")  # checked, not created
+    checks = {c.key: c for c in settings.check_all(s)}  # Isaac Sim is a developer option: not mentioned when off
+    assert set(checks) == {"robot", "gmr", "blender", "smpl", "gmt", "video", "library"}
+    assert checks["robot"].required and not checks["gmt"].required and checks["video"].ok
+    assert ("MP4" in checks["video"].detail) == (settings.find_ffmpeg() is not None)  # no ffmpeg: GIF
+    s.dev_isaac = True
     checks = {c.key: c for c in settings.check_all(s)}
     assert set(checks) == {"robot", "gmr", "isaac", "blender", "smpl", "robot_usd", "gmt", "video", "library"}
-    assert checks["robot"].required and not checks["isaac"].required and not checks["gmt"].required
-    assert checks["video"].ok and checks["robot_usd"].ok  # empty robot USD: the asset library's G1
+    assert not checks["isaac"].required and checks["robot_usd"].ok  # empty robot USD: the asset library's G1
+    assert checks["isaac"].needed_for.startswith("개발용")
 
 
 def test_label_rules_check(user, monkeypatch):
-    """The 자동 라벨 rule file is checked once one is set: a file moved or deleted since shows as missing."""
+    """The 자동 라벨 rule file is checked once one is set: a file moved or deleted since shows as missing, one
+    RetLens cannot use (a typo, a key it does not know) says why - read only, a labeler's code is not run."""
     monkeypatch.delenv("RETLENS_LABEL_RULES", raising=False)
     assert "label_rules" not in {c.key for c in settings.check_all(settings.Settings())}
-    rules = _file(user / "rules" / "mine.rules.yaml", "name: mine\n")
+    rules = _file(user / "rules" / "mine.rules.yaml", "name: mine\ntracks:\n  - track: 동작\n    rules:\n"
+                                                      "      - {label: 서기}\n")
     c = next(c for c in settings.check_all(settings.Settings(label_rules=str(rules))) if c.key == "label_rules")
     assert c.ok and c.path == str(rules)
+    bad = _file(user / "rules" / "bad.rules.yaml", "name: bad\nlabeller: {file: x.py}\n")
+    c = next(c for c in settings.check_all(settings.Settings(label_rules=str(bad))) if c.key == "label_rules")
+    assert not c.ok and "labeller" in c.detail and "자동 라벨" in c.hint
+    ran = user / "rules" / "ran.txt"  # a labeler file is checked, never imported, by the check
+    _file(user / "rules" / "lab.py", f"open({str(ran)!r}, 'w').close()\ndef label(motion, **kw):\n    return []\n")
+    lab = _file(user / "rules" / "lab.rules.yaml", "name: lab\nlabeler: lab.py\ntracks:\n"
+                                                   "  - {track: 동작, labels: [서기]}\n")
+    c = next(c for c in settings.check_all(settings.Settings(label_rules=str(lab))) if c.key == "label_rules")
+    assert c.ok and not ran.exists()
     os.remove(rules)
     c = next(c for c in settings.check_all(settings.Settings(label_rules=str(rules))) if c.key == "label_rules")
     assert not c.ok and not c.required and "규칙 파일" in c.hint and c.needed_for == "자동 라벨"

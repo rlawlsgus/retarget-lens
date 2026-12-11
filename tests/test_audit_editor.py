@@ -573,16 +573,9 @@ def test_settings_are_offered_only_for_a_missing_tool_or_model(tmp_path, monkeyp
 
 
 # ------------------------------------------------------------------------------ 추천 보정, 데이터셋 totals, sessions
-def test_no_recommendation_for_a_motion_without_scores(monkeypatch):
-    """추천 보정 찾기 on a C3D ran 8 retargets and then crashed formatting a score of None."""
-    monkeypatch.setattr(editor, "QMessageBox", _NoBox)
-    statuses = []
-    win = types.SimpleNamespace(status=lambda *a: statuses.append(a[0]))
-    item = types.SimpleNamespace(label="c3d/02_01", retarget={"foot_flat": False}, metrics={})
-    ranked = [{"text": "보정 없음", "score": None, "foot_flat": False, "swing_clearance_cm": 0.0, "self_collision": False}]
-    editor.EditorWindow._offer_recommendation(win, item, ranked * 8)
-    assert "추천할 수 없습니다" in statuses[-1]
-    assert editor._score(item) == "-" and editor._score(types.SimpleNamespace(metrics={"retarget_score": 87.4})) == "87"
+def test_score_text():
+    assert editor._score(types.SimpleNamespace(metrics={})) == "-"
+    assert editor._score(types.SimpleNamespace(metrics={"retarget_score": 87.4})) == "87"
 
 
 def test_physics_errors_show_in_the_dataset_tab(monkeypatch):
@@ -590,13 +583,21 @@ def test_physics_errors_show_in_the_dataset_tab(monkeypatch):
     t = {"motions": 3, "read": 3, "errors": 0, "total_s": 60.0, "qc_fail": 0, "qc_warn": 1, "with_falls": 0,
          "labelled": 0, "with_objects": 0}
     panel = types.SimpleNamespace(model=types.SimpleNamespace(rows=[{}, {}, {}]), _running=False, folders=["x"],
-                                  _total=3, physics=types.SimpleNamespace(isChecked=lambda: True), summary=_W())
+                                  _total=3, physics=types.SimpleNamespace(isChecked=lambda: True), summary=_W(),
+                                  headline=_W())
     monkeypatch.setattr(editor.batch, "totals", lambda rows: t)
     editor.DatasetPanel._show_totals(panel)  # totals from before phys_errors was counted
     assert "물리 오류" not in panel.summary.text
     t["phys_errors"] = 2
     editor.DatasetPanel._show_totals(panel)
     assert "물리 오류 2" in panel.summary.text
+    assert panel.headline.visible is False  # rows without 무결함 프레임: no headline
+    t.update(good_frames_pct=61.7, good_s=37.0, quality_s=60.0, corrected=2, good_frames_before_pct=52.0,
+             good_frames_after_pct=58.4)
+    editor.DatasetPanel._show_totals(panel)
+    assert panel.headline.visible and panel.headline.text == (
+        "데이터셋 무결함 프레임 62% (잰 60초 중 37초) · 추천 보정으로 52% → 58% (보정한 모션 2개)")
+    assert editor._duration(150.0) == "2.5분" and editor._duration(9000.0) == "2.5시간"
 
 
 def test_a_failed_save_over_the_api_opens_no_dialog(tmp_path, monkeypatch):
@@ -768,7 +769,7 @@ def test_retargeting_again_keeps_the_comparison(scene, monkeypatch):
     assert ("items", a) in events  # the motion just opened rides with its event
     calls = []
 
-    def again(item, ff, sw, scol):  # a retarget without GMR
+    def again(item, ff, sw, scol, opt=False):  # a retarget without GMR
         calls.append(sw)
         new = load_item(SAMPLE, log=None)
         compute_metrics(new, scene.fk, scene.limits)

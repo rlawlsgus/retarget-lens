@@ -15,16 +15,19 @@ batch / export: also a physics check that failed).
     retlens-cli align REF FILE [FILE ...]   # 기준에 시간 자동 정렬
     retlens-cli retarget FILE --out OUT.npz # save the robot motion (+ .json)
       (commands that open motions take --robot MODEL (unitree_g1 or an MJCF / URDF; default 환경 설정),
-       --smooth HZ, --foot-flat, --swing-clearance CM and --self-collision for human ones)
+       --smooth HZ, --foot-flat, --swing-clearance CM, --optimize and --self-collision for human ones)
     retlens-cli autolabel FILE [FILE ...] [--rules R.yaml] [--out DIR]   # 자동 라벨 by a rule file (no retargeting)
     retlens-cli summary FILE|DIR ... [--rules R.yaml] [--csv OUT.csv]   # 데이터셋 요약: length, label time, objects
-    retlens-cli batch FILE|DIR ... [--physics] [--rules R.yaml] [--csv OUT.csv]   # 일괄 처리: retarget + measure each
+    retlens-cli batch FILE|DIR ... [--physics] [--auto-correct] [--rules R.yaml] [--csv OUT.csv]
+                                            # 일괄 처리: retarget (each with its 추천 보정: --auto-correct) + measure
     retlens-cli export FILE|DIR ... --out DIR [--qc WARN] [--physics] [--cut] [--formats npz,csv,pkl]
                                             # 데이터셋 내보내기: the motions that pass, in pieces with --cut, + manifest
     retlens-cli c3d-qc FILE.c3d [...]       # raw marker QC only (no retargeting), by file name
     retlens-cli physics FILE [--balance harness]   # physics check: MuJoCo with the pelvis harness (seconds);
-                                            # --balance pd / gmt (MuJoCo), isaac [--assist 1] (needs the EULA accepted)
-    retlens-cli video FILE --out X.mp4 [--physics [--balance B]]   # Isaac recording (needs the EULA accepted)
+                                            # --balance pd / gmt (MuJoCo); 개발용: isaac [--assist 1] (EULA accepted)
+    retlens-cli video FILE --out X.mp4 [--physics [--balance B]]   # MuJoCo video (개발용: --engine isaac)
+    retlens-cli correction-effect FILE [...] [--controllers harness|none] [--settings none,swing,optimize]
+                                            # 추천 보정: each combination's 무결함 프레임 (데이터 품질); the pick
     retlens-cli setup [--offline]           # 설치 도우미: what is here, what is missing, what can be installed
     retlens-cli setup --install blender     # install one, only when needed (gmt / isaac: --accept-license)
     retlens-cli api                         # the running RetLens window's HTTP API (url, token)
@@ -73,7 +76,8 @@ def _scene(args):
     _check_swing(args)
     extra = {"robot": args.robot} if getattr(args, "robot", None) else {}
     return api_core.headless_scene(log=_log, smooth=args.smooth, foot_flat=args.foot_flat,
-                                   swing_clearance_cm=args.swing_clearance, self_collision=args.self_collision, **extra)
+                                   swing_clearance_cm=args.swing_clearance, self_collision=args.self_collision,
+                                   optimize=args.optimize, **extra)
 
 
 def _open(scene, files: list[str]):
@@ -189,14 +193,16 @@ def run(args) -> dict:
         os.makedirs(os.path.dirname(out), exist_ok=True)  # before retargeting, as export does
         item = load_item(args.file, robot=args.robot or settings.robot_spec(), smooth=args.smooth,
                          swing_clearance=args.swing_clearance / 100.0,
-                         foot_flat=args.foot_flat, self_collision=args.self_collision, smpl_model_dir=_smpl(), log=_log)
+                         foot_flat=args.foot_flat, self_collision=args.self_collision, smpl_model_dir=_smpl(), log=_log,
+                         optimize=args.optimize)
         item.robot.save_npz(out)
         with open(os.path.splitext(out)[0] + ".json", "w", encoding="utf-8") as f:
             json.dump(api_core.jsonable(item.info), f, ensure_ascii=False, indent=1)
         return {"out": out, "frames": item.robot.num_frames, "fps": item.robot.fps, "kind": item.kind}
 
     named = {"inspect": lambda: args.files, "metrics": lambda: args.files, "align": lambda: [args.ref, *args.files],
-             "compare": lambda: [args.a, args.b], "physics": lambda: [args.file], "video": lambda: [args.file]}
+             "compare": lambda: [args.a, args.b], "physics": lambda: [args.file], "video": lambda: [args.file],
+             "correction-effect": lambda: args.files}
     missing = [p for p in named.get(c, list)() if not os.path.exists(p)]
     if missing:  # said before the 3D scene starts (seconds)
         raise FileNotFoundError(f"없는 파일: {', '.join(missing)}")
@@ -216,16 +222,27 @@ def run(args) -> dict:
             notes = scene.auto_align(a) if args.align else None
             out = api_core.compare(scene, a, b, heading=not args.no_heading, tol_cm=args.tol)
             return {**out, "align_notes": notes} if notes is not None else out
+        if c == "correction-effect":
+            items = _open(scene, args.files)
+            split = lambda v: [x.strip() for x in v.split(",") if x.strip()] if v else None  # noqa: E731
+            controllers = [] if args.controllers == "none" else split(args.controllers)
+            return scene.correction_effect(items, split(args.settings), controllers,
+                                           progress=lambda k, n, text: text and _log(f"{k}/{n} {text}"))
         if c in ("physics", "video"):
-            isaac = c == "video" or args.balance == "isaac"  # videos are Isaac recordings
-            if isaac:
+            engine = getattr(args, "engine", "mujoco")
+            isaac = args.balance == "isaac" if c == "physics" or args.physics else engine == "isaac"
+            if isaac or engine == "isaac":
                 if not (api_core.eula_accepted() or args.isaac_accept_eula):
                     raise PermissionError("Isaac Sim needs the NVIDIA Omniverse EULA accepted by the user: open RetLens "
                                           "and accept it once (or the user passes --isaac-accept-eula themselves)")
                 scene.runner.accept_eula = True
-            # a recording without physics needs Isaac only: its robot, not the MuJoCo balance modes
-            mode = args.balance if c == "physics" or args.physics else "isaac"
-            why = scene.balance_problem(mode) if c == "physics" or args.physics else scene.robot_physics_problem("isaac")
+            # a recording without physics needs nothing but the robot (Isaac: its robot USD)
+            why, mode = "", args.balance
+            if c == "physics" or args.physics:
+                why = scene.balance_problem(mode)
+            elif engine == "isaac":
+                mode = "isaac"
+                why = scene.balance_problem("isaac") or scene.robot_physics_problem("isaac")
             if why:
                 raise RuntimeError(f"{mode}: {why}")
             scene.set_balance(args.balance)
@@ -246,12 +263,14 @@ def run(args) -> dict:
                     raise RuntimeError(why)
             if args.out:
                 scene.opts.video_dir = os.path.dirname(os.path.abspath(args.out)) or "."
-            job = scene.save_video(item)
+            job = scene.save_video(item, engine)
             done = api_core.wait_jobs(scene, args.timeout)
             result = job.result
-            if result and args.out and os.path.abspath(result) != os.path.abspath(args.out):
-                shutil.copy2(result, args.out)
-                result = os.path.abspath(args.out)
+            if result and args.out:  # a GIF (no ffmpeg) keeps its own extension
+                want = os.path.splitext(os.path.abspath(args.out))[0] + os.path.splitext(result)[1]
+                if os.path.abspath(result) != want:
+                    shutil.copy2(result, want)
+                result = want
             return {"finished": done, "state": job.state, "video": result, "message": job.message or None}
         raise ValueError(f"unknown command {c}")
     finally:
@@ -299,11 +318,12 @@ def batch(args) -> dict:
     opts = bt.BatchOptions(robot=args.robot or settings.robot_spec(), smooth=args.smooth, smpl_model_dir=_smpl(),
                            foot_flat=args.foot_flat,
                            swing_clearance_cm=args.swing_clearance, self_collision=args.self_collision,
-                           physics=args.physics, rules=args.rules)
+                           optimize=args.optimize, physics=args.physics, rules=args.rules,
+                           auto_correct=args.auto_correct)
     files = bt.motion_files(args.inputs)
     rows = bt.Batch(opts).run(files, progress=lambda done, total, row: _log(
         f"{done}/{total} {row['name']}: " + (f"error {row['error']}" if row.get("error") else
-                                            f"{row.get('qc')}, score {row.get('retarget_score')}"
+                                            f"{row.get('qc')}, defect-free frames {row.get('good_frames_pct')}%"
                                             + (" (cached)" if row.get("cached") else ""))))
     out = {**bt.totals(rows), "options": api_core.jsonable(vars(opts)), "rows": api_core.jsonable(rows)}
     if args.csv:
@@ -340,7 +360,8 @@ def export(args) -> dict:
                                  labels=not args.no_labels, range_s=tuple(args.range) if args.range else None)
     bopts = bt.BatchOptions(robot=args.robot or settings.robot_spec(), smooth=args.smooth, smpl_model_dir=_smpl(),
                             foot_flat=args.foot_flat, swing_clearance_cm=args.swing_clearance,
-                            self_collision=args.self_collision, physics=args.physics, rules=args.rules)
+                            self_collision=args.self_collision, optimize=args.optimize, physics=args.physics,
+                            rules=args.rules, auto_correct=args.auto_correct)
     m = dataset.Exporter(bopts, opts, args.out, log=_log).run(
         args.inputs, progress=lambda done, total, name: _log(f"{done}/{total} {name}"))
     out = {"out": os.path.abspath(args.out), "manifest": os.path.join(os.path.abspath(args.out), dataset.MANIFEST),
@@ -599,6 +620,16 @@ def _retarget_options(p) -> None:
                    help="스윙 발 보정: swing feet at least CM off the floor (0 = off; 2 recommended)")
     p.add_argument("--self-collision", action="store_true",
                    help="자기 관통 보정: robot parts that go through each other pushed apart (hands into hips)")
+    p.add_argument("--optimize", action="store_true",
+                   help="품질 최적화: every frame moved a little towards the 데이터 품질 criteria (standing feet on the "
+                        "floor and still, no sole under it, joints inside their limits, limbs the person's way; "
+                        "PHUMA's PhySINK); a few seconds per clip")
+
+
+def _auto_correct_options(p) -> None:
+    p.add_argument("--auto-correct", action="store_true",
+                   help="자동 보정: each human motion with its own 추천 보정 (as correction-effect picks it: the most "
+                        "무결함 프레임) instead of the corrections above (a few seconds more per clip the first time)")
 
 
 def dataset_cut_kinds() -> tuple[str, ...]:
@@ -654,7 +685,8 @@ def parser() -> argparse.ArgumentParser:
     _retarget_options(p)
     p = sub.add_parser("autolabel", help="자동 라벨: label human motions by a rule file (no retargeting)")
     p.add_argument("files", nargs="+")
-    p.add_argument("--rules", default=None, help="rule file (default: the 자동 라벨 규칙 setting / $RETLENS_LABEL_RULES)")
+    p.add_argument("--rules", default=None, help="rule file (default: the 자동 라벨 규칙 setting / $RETLENS_LABEL_RULES, "
+                                                 "else the bundled 모션 라벨러)")
     p.add_argument("--out", default=None,
                    help="folder for <stem>.labels.csv of each motion (same names: their folders below it; "
                         "a motion that fails: an earlier run's CSV there is removed)")
@@ -663,6 +695,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("inputs", nargs="+", help="motion files or folders (searched below)")
     _retarget_options(p)
     p.add_argument("--physics", action="store_true", help="also the MuJoCo harness check of each (1-3 s per clip)")
+    _auto_correct_options(p)
     p.add_argument("--rules", default=None, help="자동 라벨 by this rule file for motions without a label file")
     p.add_argument("--csv", default=None, help="also write the table here")
     p = sub.add_parser("export", help="데이터셋 내보내기: the motions that pass into one folder (+ pieces, labels, manifest)")
@@ -671,6 +704,7 @@ def parser() -> argparse.ArgumentParser:
     _retarget_options(p)
     p.add_argument("--physics", action="store_true", help="also the MuJoCo harness check: motions that fall are left "
                    "out (or, with --cut, the time around each fall is cut out)")
+    _auto_correct_options(p)
     p.add_argument("--rules", default=None, help="자동 라벨 by this rule file for motions without a label file")
     p.add_argument("--qc", choices=("PASS", "WARN", "FAIL"), default="WARN",
                    help="the worst QC let in (with --cut / --range: of each piece): PASS, WARN (default) or FAIL (all)")
@@ -678,8 +712,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-falls", action="store_true", help="keep motions that fell in the physics check")
     p.add_argument("--cut", action="store_true", help="문제 구간 잘라 내기: cut problems out, keep the pieces")
     p.add_argument("--cut-kinds", default=",".join(dataset_cut_kinds()), metavar="K,K",
-                   help="problem kinds --cut takes out (default %(default)s; also slip, swing_low, self_collision, "
-                        "joint_limit; '' for none)")
+                   help="problem kinds --cut takes out (default %(default)s; also pose, joint_limit, floating, slip, "
+                        "self_collision: the 데이터 품질 criteria; '' for none)")
     p.add_argument("--no-cut-qc", action="store_true", help="--cut leaves the frames QC cannot use")
     p.add_argument("--no-cut-falls", action="store_true", help="--cut leaves the falls")
     p.add_argument("--pad", type=float, default=0.1, metavar="S", help="--cut widens every span by S (default 0.1)")
@@ -695,8 +729,8 @@ def parser() -> argparse.ArgumentParser:
     p = sub.add_parser("c3d-qc", help="raw marker QC of C3D files")
     p.add_argument("files", nargs="+")
     for name in ("physics", "video"):
-        p = sub.add_parser(name, help="physics check (MuJoCo, or Isaac PhysX)" if name == "physics"
-                           else "Isaac Sim recording")
+        p = sub.add_parser(name, help="physics check (MuJoCo; 개발용: Isaac PhysX)" if name == "physics"
+                           else "video of the motion drawn with MuJoCo (개발용: Isaac Sim recording)")
         p.add_argument("file")
         _retarget_options(p)
         p.add_argument("--timeout", type=float, default=1200.0)
@@ -709,8 +743,22 @@ def parser() -> argparse.ArgumentParser:
         if name == "physics":
             p.add_argument("--assist", type=float, default=1.0, help="isaac: pelvis harness scale (0 = none)")
         else:
-            p.add_argument("--out", default=None, help="the .mp4 to write (default: the video folder)")
-            p.add_argument("--physics", action="store_true", help="record the simulated motion")
+            p.add_argument("--out", default=None, help="the .mp4 to write (default: the video folder; a .gif beside "
+                                                       "it when there is no ffmpeg)")
+            p.add_argument("--physics", action="store_true", help="draw the simulated motion")
+            p.add_argument("--engine", choices=("mujoco", "isaac"), default="mujoco",
+                           help="mujoco (default): drawn with MuJoCo; isaac: Isaac Sim recording (개발용: 환경 설정 > "
+                                "개발용 on, EULA accepted)")
+    p = sub.add_parser("correction-effect", help="추천 보정 / 보정 효과: each human motion retargeted in the combinations of the corrections (스윙 발 at the height of 0.5-4 cm that suits it) and its 데이터 품질 (무결함 프레임: frames without any of the paper-based problems); the pick (the most 무결함 프레임, fewest corrections within 1 point; its corrections) and, 부가, no correction and the pick played with the MuJoCo harness")
+    p.add_argument("files", nargs="+")
+    p.add_argument("--controllers", default=None,
+                   help="부가 physics on no correction and the pick: harness (default), gmt, pd, comma-separated; "
+                        "none = no physics")
+    p.add_argument("--settings", default=None,
+                   help="the combinations to measure, comma-separated names of the corrections joined by _ in the "
+                        "order foot_flat, swing, optimize, self_collision (e.g. none,swing,foot_flat_optimize); "
+                        "default: all but swing with optimize (12); none is always measured")
+    _retarget_options(p)
     p = sub.add_parser("setup", help="setup assistant: optional programs here / missing / installable (JSON)")
     p.add_argument("--offline", action="store_true", help="skip the publishers' reachability check")
     p.add_argument("--install", choices=("blender", "gmt", "isaac", "smpl"), default=None,

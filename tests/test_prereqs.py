@@ -123,6 +123,9 @@ def _blob(data: bytes) -> str:
 
 def test_probe_decides(pc, monkeypatch):
     monkeypatch.setattr(prereqs, "free_gb", lambda _p: 100.0)
+    assert prereqs.keys() == ("blender", "gmt", "smpl")  # Isaac Sim: a developer option, listed when it is on
+    settings.save(settings.Settings(dev_isaac=True))
+    assert prereqs.keys() == prereqs.KEYS
     st = {s.key: s for s in prereqs.probe_all(online=False)}
     assert st["blender"].state == "missing" and st["blender"].action == "install"
     assert st["gmt"].action == "install" and st["gmt"].license.consent

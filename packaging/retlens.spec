@@ -7,7 +7,8 @@
 #   retlens/io/blender_fbx_script.py, cmu_frame_rates.json      read next to their modules
 #   retlens/gmr/ik_configs/*.json                               vendored GMR IK configs
 #   viser/client/build/                                           the 3D view's web client
-# Left out: torch, smplx and GMR's own package (development only), Isaac Sim (installed by
+# torch (CPU) is in for 품질 최적화 (retlens/quality_opt.py, imported when it runs: a hidden import).
+# Left out: smplx and GMR's own package (development only), Isaac Sim (installed by
 # the user), licence-gated data (never staged).
 
 import glob
@@ -34,6 +35,8 @@ datas += collect_data_files("viser", includes=["client/build/**"])
 datas += collect_data_files("trimesh")
 
 hiddenimports = ["daqp"] + collect_submodules("qpsolvers.solvers")  # qpsolvers finds solvers by trying imports
+hiddenimports += ["torch"]  # 품질 최적화 imports it only when it runs
+hiddenimports += collect_submodules("retlens.motion_labeler")  # the bundled labeler: configs/motion_labeler/*.py imports it
 
 # QtWebEngineProcess.exe also next to the Qt DLLs (the bundle's top): there the sandboxed renderer
 # finds them (retlens.app.editor.webengine_sandbox_workaround points Qt at this copy)
@@ -42,7 +45,7 @@ from PySide6.QtCore import QLibraryInfo  # noqa: E402
 binaries = [(os.path.join(QLibraryInfo.path(QLibraryInfo.LibraryExecutablesPath), "QtWebEngineProcess.exe"), ".")]
 
 excludes = [
-    "torch", "smplx", "general_motion_retargeting",  # development-only paths
+    "smplx", "general_motion_retargeting",  # development-only paths
     "isaacsim", "omni", "carb", "pxr",  # Isaac Sim runs as its own program
     # GMR solves with daqp; the other QP solvers in the env are left out (osqp's native backend is
     # not picked up, and its import then fails with a RuntimeError that stops mink loading)

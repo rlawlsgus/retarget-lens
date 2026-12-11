@@ -32,4 +32,6 @@ def test_problem_spans_by_kind():
     out = problems.problem_spans({"slip": slip, "penetration": np.zeros(60, bool), "marker_gap": (gap, 120.0),
                                   "unknown": slip}, fps)
     assert out == {"slip": [(1.0, 1.5)], "marker_gap": [(0.0, 0.1)]}  # kinds without a span, and others, left out
-    assert list(problems.KINDS) == ["slip", "penetration", "swing_low", "self_collision", "joint_limit", "marker_gap"]
+    assert list(problems.KINDS) == ["pose", "joint_limit", "floating", "penetration", "slip", "self_collision",
+                                    "marker_gap"]
+    assert set(problems.FROM_QUALITY.values()) <= set(problems.KINDS)

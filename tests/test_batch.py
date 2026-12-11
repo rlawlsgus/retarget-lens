@@ -61,7 +61,7 @@ def test_batch_rows_cache_and_errors(session, tmp_path):
     out = batch.write_csv(rows, str(tmp_path / "table.csv"))
     with open(out, encoding="utf-8-sig") as f:
         lines = f.read().splitlines()
-    assert lines[0].split(",")[:4] == ["모션", "폴더", "길이 (s)", "리타게팅 점수"] and len(lines) == 4
+    assert lines[0].split(",")[:4] == ["모션", "폴더", "길이 (s)", "무결함 프레임 (%)"] and len(lines) == 4
     header = lines[0].split(",")
     assert header.index("첫 넘어짐 원인") == header.index("물리 넘어짐") + 1
 

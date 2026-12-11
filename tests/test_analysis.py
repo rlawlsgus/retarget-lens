@@ -115,6 +115,75 @@ def test_swing_clearance_lifts_only_skimming_swing_feet():
     assert np.array_equal(out.dof_pos[:, others], drag.dof_pos[:, others])  # arms / waist untouched
 
 
+def _drag():
+    """G1 with knees a little bent, both feet dragged along the floor at 1 m/s between 0.25 s stands (45 frames)."""
+    fk = analysis.FootKinematics("unitree_g1")
+    joints = g1_motion(seconds=1.0, fps=30.0).joint_names
+    T = 45
+    dof = np.zeros((T, 29))
+    for side in ("left", "right"):
+        dof[:, joints.index(f"{side}_hip_pitch_joint")] = -0.3
+        dof[:, joints.index(f"{side}_knee_joint")] = 0.6
+        dof[:, joints.index(f"{side}_ankle_pitch_joint")] = -0.3
+    x = np.concatenate([np.zeros(8), np.linspace(0, 1.0, 31)[1:], np.ones(7)])
+    return fk, _on_floor(fk, joints, dof, x)
+
+
+def test_swing_clearance_keeps_what_the_person_keeps_low():
+    """A foot the person keeps on the floor (their ankle not raised: rise 0) is not lifted, one they lift is lifted as
+    without the person; no knee or ankle moves more than max_move for the lift (the rest of the lift is left)."""
+    _need_retargeting()
+    from retlens.retarget import ensure_swing_clearance
+
+    fk, drag = _drag()
+    T = drag.num_frames
+    ref, info = ensure_swing_clearance(drag, clearance=0.02)
+    assert info["frames_changed"] > 0 and info["kept_low_like_person_frames"] is None
+    kept, info = ensure_swing_clearance(drag, clearance=0.02, rise=np.zeros((T, 2)))
+    assert info["frames_changed"] == 0 and info["kept_low_like_person_frames"] > 0
+    assert np.array_equal(kept.dof_pos, drag.dof_pos)
+    lifted, _ = ensure_swing_clearance(drag, clearance=0.02, rise=np.full((T, 2), 0.1))
+    assert np.allclose(lifted.dof_pos, ref.dof_pos)
+    small, info = ensure_swing_clearance(drag, clearance=0.02, max_move=0.003)
+    assert info["lift_scaled_back_frames"] > 0
+    s0, s_ref, s_small = (fk.run(m)["sole"][12:34] for m in (drag, ref, small))
+    assert np.all(s_small - s0 < s_ref - s0) and np.all(s_small - s0 > 0)  # lifted, less
+
+
+def test_floor_track_skips_a_foot_held_up():
+    """With near: a foot standing still in the air (the other one sliding on the floor) is not the floor."""
+    T = 90
+    sole = np.zeros((T, 2))
+    sole[30:60, 1] = 0.15  # the second foot held up, still
+    speed = np.zeros((T, 2))
+    speed[30:60, 0] = 1.0  # the first one sliding meanwhile
+    speed[:30, 1] = speed[60:, 1] = 1.0
+    plain = analysis.floor_track(sole, speed, 30.0)
+    assert plain[45] == pytest.approx(0.15)
+    assert np.allclose(analysis.floor_track(sole, speed, 30.0, near=0.03), 0.0)
+
+
+def test_corrections_on_the_cached_retarget_are_a_retarget_with_them(tmp_path, monkeypatch):
+    """compare.load_item puts the corrections on the cached retarget without them (cached too): no second IK, the same
+    motion as retargeting with them."""
+    _need_retargeting()
+    from retlens import compare
+    from retlens.retarget import retarget_file
+
+    monkeypatch.setattr(compare, "CACHE", str(tmp_path))
+    bvh = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "samples", "synthetic_walk.bvh")
+    it = compare.load_item(bvh, foot_flat=True, swing_clearance=0.02, self_collision=True, log=None)
+    assert it.info["corrected_from"] == os.path.basename(compare.cache_path(bvh, "unitree_g1", 6.0, 30.0))
+    assert os.path.isfile(compare.cache_path(bvh, "unitree_g1", 6.0, 30.0))
+    assert "kept_low_like_person_frames" in it.info["swing_clearance"]
+    m, info = retarget_file(bvh, smooth_hz=6.0, fps=30.0, foot_flat=True, swing_clearance=0.02, self_collision=True,
+                            log=None)
+    assert np.allclose(it.robot.dof_pos, m.dof_pos, atol=1e-4) and np.allclose(it.robot.root_pos, m.root_pos, atol=1e-5)
+    assert info["swing_clearance"]["frames_changed"] == it.info["swing_clearance"]["frames_changed"]
+    again = compare.load_item(bvh, foot_flat=True, swing_clearance=0.02, self_collision=True, log=None)
+    assert np.array_equal(again.robot.dof_pos, it.robot.dof_pos)  # from the cache
+
+
 def _on_floor(fk, joints: list[str], dof: np.ndarray, x: np.ndarray | None = None) -> RobotMotion:
     """G1 at these joint angles, pelvis upright at x (default 0) and lowered until the lowest sole point is on the floor."""
     T = len(dof)

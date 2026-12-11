@@ -321,27 +321,36 @@ def test_auto_labels_by_a_rule_file(scene, tmp_path):
 
 
 def test_videos_are_named_by_what_they_record(scene, monkeypatch):
-    """The same clip retargeted another way is recorded to its own file: an existing file is
-    handed back as done (physics_runner), so the old recording must not sit at the new one's path."""
-    jobs = []
+    """동영상 저장 (MuJoCo): the same clip retargeted another way is drawn to its own file - an existing file is
+    handed back as done (retlens.video), so the old video must not sit at the new one's path. Isaac's recording is
+    a developer option: refused while 환경 설정 > 개발용 is off."""
+    from retlens import settings
+    from retlens.physics_runner import PhysicsJob
 
-    def submit(job, motion, on_done):  # no Isaac: the job is taken as done
-        job.state = "done"
-        jobs.append(job)
-        return job
+    paths, specs = [], []
 
-    monkeypatch.setattr(scene.runner, "_submit", submit)
+    def request(spec, video, on_done=None):  # nothing drawn: the job is taken as done
+        paths.append(os.path.abspath(video))
+        specs.append(spec)
+        return PhysicsJob(key=video, name="v", assist=-1.0, out_dir="", kind="video", state="done", result=video)
+
+    monkeypatch.setattr(scene.videos, "request", request)
     a = scene.add(SAMPLE)
     try:
         scene.save_video(a)
-        first = jobs[-1].outputs[0]
+        first = paths[-1]
         assert os.path.dirname(first) == os.path.abspath(scene.opts.video_dir) and first.endswith(".mp4")
         assert os.path.basename(first).startswith("samples_synthetic_g1_walk_kinematic_")
+        assert specs[-1].robot is a.robot and specs[-1].model == scene.robot_profile.mjcf
         scene.save_video(a)
-        assert jobs[-1].outputs[0] == first  # the same motion: the same file, reused
+        assert paths[-1] == first  # the same motion: the same file, reused
         a.robot.dof_pos[:, 0] += 0.05  # as if retargeted with other settings
         scene.save_video(a)
-        assert jobs[-1].outputs[0] != first and jobs[-1].key != jobs[0].key
+        assert paths[-1] != first
+        monkeypatch.setattr(settings.load(), "dev_isaac", False)
+        with pytest.raises(RuntimeError, match="개발용"):
+            scene.save_video(a, "isaac")
+        assert "개발용" in scene.balance_problem("isaac")
     finally:
         scene.remove(a)
 
@@ -354,7 +363,8 @@ def test_retarget_settings_apply_to_motions_opened_next(scene, tmp_path, monkeyp
 
     monkeypatch.setattr(compare, "CACHE", str(tmp_path))  # not the user's retarget cache
     bvh = os.path.join(os.path.dirname(SAMPLE), "synthetic_walk.bvh")
-    off = {"smooth_hz": 6.0, "foot_flat": False, "swing_clearance_cm": 0.0, "self_collision": False}
+    off = {"smooth_hz": 6.0, "foot_flat": False, "swing_clearance_cm": 0.0, "self_collision": False,
+           "optimize": False}
     assert scene.retarget_settings() == off
     plain = scene.add(bvh)
     events = []
@@ -400,31 +410,126 @@ def test_retarget_one_motion_again(scene, tmp_path, monkeypatch):
     try:
         scene.set_offset(first, 0.5)
         first.labels = MotionLabels(path="x.csv", segments=[Segment(label="walk", start=0.0, end=1.0)])
-        before = first.metrics["retarget_score"]
+        before, good = first.metrics["retarget_score"], first.metrics["good_frames_pct"]
         new = scene.retarget_again(first, swing_clearance_cm=2.0)
         assert first not in scene.items and scene.items.index(new) == 0 and scene.items[1] is other  # same place
         assert (new.label, new.color, new.offset) == (first.label, first.color, 0.5) and new.labels is first.labels
         assert new.retarget["swing_clearance_cm"] == 2.0 and not new.retarget["foot_flat"]  # the rest: its own
         assert new.info["previous_retarget"] == {"foot_flat": False, "swing_clearance_cm": 0.0, "self_collision": False,
-                                                 "score": before}
+                                                 "optimize": False, "score": before, "good": good}
         assert dict(scene.item_facts(new))["다시 리타게팅"].startswith("보정 없음 → 스윙 발 2 cm")
         with pytest.raises(ValueError):
             scene.retarget_again(other)  # a robot motion: nothing to retarget
-        calls = []
-
-        def fake(item, ff, sw, scol):  # the ranking without 8 real retargets
-            calls.append((ff, sw, scol))
-            return SimpleNamespace(metrics={"retarget_score": 50 + 20 * ff + 10 * (sw > 0) - 5 * scol, "retarget_grade": "-"})
-
-        monkeypatch.setattr(scene, "_load_with", fake)
-        steps = []
-        ranked = scene.recommend_retarget(new, lambda done, total, text: steps.append(done))
-        assert len(calls) == 8 and len(set(calls)) == 8 and steps == list(range(9))
-        assert ranked[0]["text"] == "디딤발 평평 + 스윙 발 2 cm" and ranked[0]["score"] == 80 and ranked[-1]["score"] == 45
         assert api_core.item_info(scene, new)["retarget"]["swing_clearance_cm"] == 2.0
     finally:
         for it in list(scene.items):
             scene.remove(it)
+
+
+def test_correction_effect(scene, tmp_path, monkeypatch):
+    """보정 효과 and 추천 보정: each human motion in each setting (보정 없음 first) and its 무결함 프레임, the pick (the
+    most 무결함 프레임, fewest corrections within the noise), then 부가 physics on 보정 없음 and the pick only; the rows,
+    the summary and its words; a setting that fails is said and the rest go on; a stop drops the motion under way;
+    robot motions are left out. A run is the physics mode's (here a stand-in simulation)."""
+    import time
+
+    from retlens import correction_effect as ce
+    from retlens import data_quality as dq
+    from retlens import policy_replay as pr
+    from retlens.policy_runner import Cancelled, PolicyRunner
+
+    human = SimpleNamespace(label="walk", source="walk.bvh", retarget={"foot_flat": False}, robot=None)
+    robot = SimpleNamespace(label="robot", source="robot.npz", retarget={}, robot=None)
+    made = []
+
+    def load_with(item, ff, sw, scol, opt):  # no real retargets: the swing correction fixes the floor, at any height
+        made.append((ff, sw, scol, opt))
+        if (ff, sw, scol, opt) == (True, 0.0, False, False):
+            raise ValueError("no feet")
+        good = 60.0 if not sw else 70.5 if scol else 70.0
+        return SimpleNamespace(robot=SimpleNamespace(num_frames=90, corr=(ff, sw, scol, opt)), metrics={
+            "retarget_score": 90.0, dq.GOOD: good, **{k: 0.0 for k in dq.KEYS.values()},
+            dq.KEYS["penetration"]: 0.0 if sw else 12.0})
+
+    def physics(item, c, cancel=None):  # and lowers the harness force
+        sw = item.robot.corr[1]
+        if c == "harness":
+            return {"falls": 0 if sw else 1, "harness_force_per_body_weight": {"mean": 0.1 if sw else 0.3}}
+        return {"falls": 1, "body_error_cm": 8.0}
+
+    monkeypatch.setattr(scene, "_load_with", load_with)
+    monkeypatch.setattr(scene, "_physics_metrics", physics)
+    steps = []
+    every = "foot_flat_swing_self_collision"
+    res = scene.correction_effect([robot, human], [every, "foot_flat", "swing", every], ["pd", "harness", "isaac"],
+                                  progress=lambda k, n, text: steps.append((k, n)))
+    assert res["settings"] == ["none", every, "foot_flat", "swing"] and res["controllers"] == ["harness", "pd"]
+    assert res["skipped"] == ["robot"] and res["unavailable"] == {"isaac": "알 수 없는 물리"} and not res["cancelled"]
+    grid = lambda ff: [(ff, cm, False, False) for cm in (0.5, 1.0, 2.0, 3.0, 4.0)]  # noqa: E731
+    assert made == [(False, 0.0, False, False), *grid(True), (True, 0.5, True, False), (True, 0.0, False, False),
+                    *grid(False)]  # each swing height tried with and without 디딤발 평평; the lowest as good wins
+    assert steps[0] == (0, 17) and steps[-1] == (17, 17)  # 13 loads + 2 controllers x (보정 없음, 추천)
+    rows = {r["setting"]: r for r in res["rows"]}
+    assert rows["none"][dq.GOOD] == 60.0 and rows["none"]["harness_pct"] == 30.0 and rows["none"]["pd_falls"] == 1
+    assert rows["foot_flat"]["error"] == "ValueError: no feet" and "harness_pct" not in rows[every]  # 부가: none, pick
+    assert rows[every]["text"] == "디딤발 평평 + 스윙 발 0.5 cm + 자기 관통"
+    assert res["picks"]["walk"] == {"setting": "swing", "corrections": [False, 0.5, False, False],
+                                    "text": "스윙 발 0.5 cm", "excluded": {}}  # every: 0.5 more, two corrections more
+    assert rows["swing"]["picked"] and rows["swing"]["harness_pct"] == 10.0
+    assert rows["pick"]["picked_setting"] == "swing" and rows["pick"][dq.GOOD] == 70.0
+    assert res["keys"] == ["harness_pct", "harness_falls", "pd_falls", "pd_body_err_cm"]
+    assert res["sentences"][:2] == ["추천: 스윙 발 0.5 cm. 무결함 프레임 60% → 70%.", "줄어든 문제: 바닥 뚫림 12% → 0%."]
+    assert res["sentences"][-1].startswith("부가 (물리, 동작 종류에 따라 달라 추천에는 쓰지 않음): 보조 힘 체중의 30.0% → 10.0%")
+    bare = scene.correction_effect([human], ["swing"], [])
+    assert bare["controllers"] == [] and bare["keys"] == [] and "harness_pct" not in bare["rows"][0]
+    with pytest.raises(ValueError):
+        scene.correction_effect([robot])
+    with pytest.raises(ValueError):
+        scene.correction_effect([human], ["sideways"])
+
+    def stop_on_pick(item, c, cancel=None):  # a stop during the pick's run: the motion is dropped
+        if item.robot.corr[1]:
+            raise Cancelled()
+        return physics(item, c)
+
+    monkeypatch.setattr(scene, "_physics_metrics", stop_on_pick)
+    res = scene.correction_effect([human], ["swing"], ["harness"])
+    assert res["cancelled"] and res["rows"] == [] and res["picks"] == {} and res["sentences"] == []
+    monkeypatch.undo()
+
+    # one run on the physics mode's runner: queued, then read from its saved result (cached after)
+    def sim(motion, controller, progress):
+        n = int(round(motion.duration * 50)) + 1
+        idx = np.clip(np.round(np.arange(n) / 50 * motion.fps).astype(int), 0, motion.num_frames - 1)
+        col = [motion.joint_names.index(j) for j in pr.GMT_DOFS]
+        runs.append(controller)
+        return pr.Result(controller, np.arange(n) / 50, motion.root_pos[idx], motion.root_quat[idx],
+                         motion.dof_pos[idx][:, col],
+                         {"controller": controller, "falls": 0, "fall_times_s": [], "fall_causes": [], "hold_falls": 0,
+                          "hold_fall_times_s": [], "body_error_cm": 4.0, "torque_saturated_ratio": 0.0,
+                          "harness_force_per_body_weight": {"mean": 0.12, "p95": 0.2, "max": 0.3}})
+
+    runs = []
+    old = scene.policy
+    scene.policy = PolicyRunner(str(tmp_path / "policy"), gmt_root=str(tmp_path / "GMT"), simulate=sim, log=lambda *_: None)
+    scene.policy.problem = lambda controller: ""
+    a = scene.add(SAMPLE)
+    try:
+        t0 = time.time()
+        m = scene._physics_metrics(a, "harness")
+        assert m["harness_force_per_body_weight"]["mean"] == 0.12
+        assert ce_outcomes(m) == {"harness_falls": 0, "harness_fall_notes": [], "harness_pct": 12.0}
+        assert scene._physics_metrics(a, "harness") == m and runs == ["harness"] and time.time() - t0 < 30
+    finally:
+        scene.remove(a)
+        scene.policy.shutdown()
+        scene.policy = old
+
+
+def ce_outcomes(m):
+    from retlens.correction_effect import outcomes_of
+
+    return outcomes_of(m, "harness")
 
 
 def test_problems_and_label_segments(scene, tmp_path):
@@ -608,8 +713,12 @@ def test_balance_modes(scene, tmp_path):
 
 
 def test_batched_kinematics_match_the_urdf(scene):
-    """RobotBatch's numpy forward kinematics against yourdfpy, link by link."""
-    urdf, rb = scene.urdf, scene.robots
+    """RobotBatch's numpy forward kinematics against yourdfpy, link by link (the scene draws from a Drawing, the
+    URDF's joints as plain data: yourdfpy itself moves the links here)."""
+    import yourdfpy
+
+    rb = scene.robots
+    urdf = yourdfpy.URDF.load(DEFAULT_URDF, build_scene_graph=True, load_meshes=False)
     rng = np.random.default_rng(0)
     cfg = rng.uniform(-0.8, 0.8, (3, len(rb.joint_names)))
     T_base = np.tile(np.eye(4), (3, 1, 1))
@@ -654,7 +763,7 @@ def test_label_edits_undo_and_save(scene, tmp_path, monkeypatch):
         assert set(scene.label_names()) == {"걷기", "서기"}
         hist = scene.label_history[a]
         a.retarget = {"foot_flat": False, "swing_clearance_cm": 0.0, "self_collision": False}
-        monkeypatch.setattr(scene, "_load_with", lambda item, ff, sw, sc: scene_module_load(item))
+        monkeypatch.setattr(scene, "_load_with", lambda item, ff, sw, sc, opt=False: scene_module_load(item))
         b = scene.retarget_again(a, foot_flat=True)
         assert b.labels is saved and scene.label_history.get(b) is hist and a not in scene.label_history
         scene.remove(b)
@@ -687,7 +796,7 @@ def test_cut_time_is_an_undo_step(scene, monkeypatch):
         scene.undo_labels(a, redo=True)
         assert scene.cut_spans(a)[0] == (0.2, 0.6)
         a.retarget = {"foot_flat": False, "swing_clearance_cm": 0.0, "self_collision": False}
-        monkeypatch.setattr(scene, "_load_with", lambda item, ff, sw, sc: scene_module_load(item))
+        monkeypatch.setattr(scene, "_load_with", lambda item, ff, sw, sc, opt=False: scene_module_load(item))
         cuts = scene.cut_spans(a)
         b = scene.retarget_again(a, foot_flat=True)
         assert scene.cut_spans(b) == cuts and a not in scene.cuts
@@ -789,7 +898,7 @@ def test_one_history_undoes_the_work(scene, monkeypatch):
         assert b.offset == 0.5
 
         b.retarget = {"foot_flat": False, "swing_clearance_cm": 0.0, "self_collision": False}
-        monkeypatch.setattr(scene, "_load_with", lambda item, ff, sw, sc: scene_module_load(item))
+        monkeypatch.setattr(scene, "_load_with", lambda item, ff, sw, sc, opt=False: scene_module_load(item))
         c = scene.retarget_again(b, foot_flat=True)
         assert scene.items == [a, c] and scene.undo_text()[0] == f"다시 리타게팅 ({c.label})"
         scene.set_offset(c, 2.0)
