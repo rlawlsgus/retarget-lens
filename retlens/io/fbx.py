@@ -379,6 +379,33 @@ def _object_track(o: dict, s: float, dropped: int, ground_offset: float) -> Obje
                        faces=np.asarray(o["faces"], dtype=np.int64))
 
 
+def cut_fbx(person: str, pieces: list[dict], props: list[dict] = (), skip: int = 0, take: str | None = None,
+            timeout: float = 3600) -> dict:
+    """Cut a person FBX (and its take's prop files) into pieces with Blender (blender_fbx_script cut), one Blender
+    run per call. pieces: [{"i0", "i1", "out", "props_out": [path or None per prop file]}], i0 / i1 frames of the
+    motion as load_fbx reads it (0 = its first frame after the `skip` frames it dropped; end excluded); props:
+    [{"file", "take"}]. Each piece is written from frame 0, every frame baked, the whole file; a prop file's piece is
+    the same stretch of the capture's time. Returns what was done ({"person": [...], "props": [...], "key_fps",
+    "first_frame"}); raises when Blender could not."""
+    import json
+
+    for p in pieces:
+        for out in [p["out"], *(o for o in p.get("props_out") or () if o)]:
+            os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="retlens_cut_") as tmp:
+        job, result = os.path.join(tmp, "job.json"), os.path.join(tmp, "done.json")
+        with open(job, "w", encoding="utf-8") as f:
+            json.dump({"pieces": [{"i0": int(p["i0"]), "i1": int(p["i1"]), "out": os.path.abspath(p["out"]),
+                                   "props_out": [os.path.abspath(o) if o else None for o in p.get("props_out") or ()]}
+                                  for p in pieces],
+                       "skip": int(skip), "take": take or "", "result": result,
+                       "props": [{"file": os.path.abspath(q["file"]), "take": q.get("take") or ""} for q in props]},
+                      f, ensure_ascii=False)
+        run_blender("cut", os.path.abspath(person), job, timeout=timeout)
+        with open(result, encoding="utf-8") as f:
+            return json.load(f)
+
+
 def bvh_to_fbx(bvh: str, out: str, scale: float | str = "auto") -> str:
     """Convert a BVH to FBX with Blender (armature only, every frame baked).
 

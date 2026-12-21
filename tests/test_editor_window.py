@@ -203,7 +203,7 @@ def test_cut_the_idle_end_and_save_as(tmp_path, monkeypatch):
     class Dlg:  # 다른 이름으로 저장 answered: this folder, this name, npz with labels
         seen = {}
 
-        def __init__(self, parent, store, label, duration, kept, cuts, start, name, splits=()):
+        def __init__(self, parent, store, label, duration, kept, cuts, start, name, splits=(), hints=None):
             Dlg.seen.update(kept=kept, cuts=cuts, name=name, splits=splits)
             self.folder = type("F", (), {"path": lambda _s: str(out)})()
             self.formats = type("F", (), {"value": lambda _s: ("npz",)})()
@@ -460,6 +460,163 @@ def test_the_save_all_dialog_names(tmp_path, monkeypatch):
     dlg2.table.item(1, 3).setText("x")  # x_01, x_02: x_01 twice
     dlg2.accept()
     assert warned and "x_01" in warned[0] and dlg2.result() != QDialog.Accepted
+
+
+def test_save_as_writes_the_human_motion_too(tmp_path, monkeypatch):
+    """다른 이름으로 저장 with 사람 모션: a BVH split by its label track (라벨 구간마다 파일 나누기) gives one robot npz
+    and one BVH per segment under the label names, the BVH frames those of the source, one json for both; the 형식
+    box is there and remembered; a robot motion has no person to save."""
+    import numpy as np
+    import viser
+
+    from retlens.app import editor, export_dialogs
+    from retlens.app import scene as scmod
+    from retlens.io.bvh import load_bvh
+    from retlens.synthetic import walking_bvh_text
+
+    user = tmp_path / "user"
+    user.mkdir()
+    (user / "settings.json").write_text(json.dumps({"api_enabled": False}), encoding="utf-8")
+    monkeypatch.setenv("RETLENS_USER_DIR", str(user))
+    monkeypatch.setattr(editor, "app_settings", lambda: QSettings(str(tmp_path / "layout.ini"), QSettings.IniFormat))
+    store = QSettings(str(tmp_path / "s.ini"), QSettings.IniFormat)
+    row = export_dialogs.FormatRow(store, human=True)
+    assert export_dialogs.HUMAN_FORMAT not in row.value()  # off until asked for
+    row.boxes[export_dialogs.HUMAN_FORMAT].setChecked(True)
+    row.save(store)
+    assert export_dialogs.HUMAN_FORMAT in export_dialogs.FormatRow(store, human=True).value()
+    assert export_dialogs.HUMAN_FORMAT not in export_dialogs.FormatRow(store).value()  # not offered elsewhere
+    src = tmp_path / "take" / "walk_demo.bvh"
+    src.parent.mkdir()
+    src.write_text(walking_bvh_text(seconds=3.0, fps=60.0), encoding="utf-8")
+    (tmp_path / "take" / "walk_demo.labels.csv").write_text(
+        "label,start_s,end_s,track\ngo,0.5,1.5,unit\ngo,1.5,2.5,unit\n", encoding="utf-8")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = viser.ViserServer(host="127.0.0.1", port=port, verbose=False)
+    sc = scmod.MotionScene(server, scmod.load_robot_urdf(DEFAULT_URDF, 0.02, log=lambda *_: None),
+                           scmod.SceneOptions(video_dir=str(tmp_path / "videos")), log=lambda *_: None)
+    win = None
+    try:
+        win = editor.EditorWindow(sc, f"http://127.0.0.1:{port}")
+        win.auto_setup = False
+        win.show()
+        APP.processEvents()
+        it = sc.add(str(src))
+        robot_only = sc.add(SAMPLE)
+        APP.processEvents()
+        assert it.labels is not None and win._human_save_problem(robot_only, ("npz", "human"))
+        assert win._human_save_problem(it, ("npz", "human")) is None and win._human_save_problem(robot_only, ("npz",)) is None
+        m = QMenu()
+        win.motion_menu(m, it)
+        sub = next(a.menu() for a in m.actions() if a.menu() is not None and a.text().startswith("시간 잘라내기"))
+        by_track = next(a.menu() for a in sub.actions() if a.menu() is not None and a.text() == "라벨 구간마다 파일 나누기")
+        next(a for a in by_track.actions() if a.text().startswith("unit")).trigger()
+        kept = sc.parts(it)
+        assert kept == [(0.5, 1.5), (1.5, 2.5)] and win._part_label_names(it, kept) == ["go_01", "go_02"]
+        out = str(tmp_path / "out")
+        names = ["go_01", "go_02"]
+        assert sorted(os.path.basename(p) for p in win._human_files(it, out, names, ("npz", "human"), True)) == \
+            ["go_01.bvh", "go_01.json", "go_01.labels.csv", "go_02.bvh", "go_02.json", "go_02.labels.csv"]
+        res = win._write_saved_as(it, out, names, ("npz", "human"), True)
+        full = load_bvh(str(src))
+        for p, t0 in zip(res["pieces"], (0.5, 1.5)):
+            assert [os.path.basename(f) for f in p["files"]] == [p["name"] + ".npz", p["name"] + ".bvh"]
+            assert os.path.isfile(p["info"]) and os.path.isfile(p["labels"])
+            m = load_bvh(os.path.join(out, p["name"] + ".bvh"))
+            i0 = round(t0 * full.fps)
+            assert m.num_frames == 60 and np.allclose(m.positions, full.positions[i0:i0 + 60])
+            j = json.load(open(os.path.join(out, p["name"] + ".json"), encoding="utf-8"))
+            assert j["human"]["file"] == p["name"] + ".bvh" and j["human"]["source_frames"] == [i0, i0 + 60]
+            assert j["source_start_s"] == t0  # the robot's own entries kept
+        assert res["human"]["format"] == "bvh"
+        win.label_undo()  # the split by track is one step
+        assert sc.parts(it) == [(0.0, it.robot.duration)]
+    finally:
+        if win is not None:
+            win.hide()
+            win.deleteLater()
+            QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            APP.processEvents()
+        sc.runner.shutdown()
+        server.stop()
+
+
+def test_save_as_writes_the_physics_values(tmp_path, monkeypatch):
+    """다른 이름으로 저장 with 물리 값: the window's MuJoCo result cut to the same parts as <name>_sim.npz + .json beside
+    the robot files (alone: with their labels), the box off until asked for; a physics result has nothing to add."""
+    import viser
+
+    from retlens.app import editor, export_dialogs
+    from retlens.app import scene as scmod
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from test_sim_export import _result
+
+    user = tmp_path / "user"
+    user.mkdir()
+    (user / "settings.json").write_text(json.dumps({"api_enabled": False}), encoding="utf-8")
+    monkeypatch.setenv("RETLENS_USER_DIR", str(user))
+    monkeypatch.setattr(editor, "app_settings", lambda: QSettings(str(tmp_path / "layout.ini"), QSettings.IniFormat))
+    store = QSettings(str(tmp_path / "s.ini"), QSettings.IniFormat)
+    assert export_dialogs.PHYS_FORMAT not in export_dialogs.FormatRow(store, physics=True).value()
+    assert export_dialogs.PHYS_FORMAT in export_dialogs.FormatRow(store, physics=True).boxes
+    assert export_dialogs.save_as_files("o", ["a"], (export_dialogs.PHYS_FORMAT,), True) == []  # no robot file
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = viser.ViserServer(host="127.0.0.1", port=port, verbose=False)
+    sc = scmod.MotionScene(server, scmod.load_robot_urdf(DEFAULT_URDF, 0.02, log=lambda *_: None),
+                           scmod.SceneOptions(video_dir=str(tmp_path / "videos")), log=lambda *_: None)
+    win = None
+    try:
+        win = editor.EditorWindow(sc, f"http://127.0.0.1:{port}")
+        win.auto_setup = False
+        it = sc.add(SAMPLE)
+        APP.processEvents()
+        dur = it.robot.duration
+        asked = []
+        sim = _result(tmp_path / "cache" / "walk_sim.npz", seconds=dur + 1.0 / it.robot.fps, bad=[(0.2, 0.4)])
+        monkeypatch.setattr(sc.policy, "result", lambda m, c, info=None, timeout=None: asked.append((m, c)) or sim)
+        monkeypatch.setattr(sc.policy, "problem", lambda c: "")
+        monkeypatch.setattr(sc, "robot_physics_problem", lambda mode: "")
+        assert win._phys_save_problem(it, ("npz", "physics")) is None and win._phys_save_problem(it, ("npz",)) is None
+        sc.set_balance("isaac")
+        assert "MuJoCo" in win._phys_save_problem(it, ("npz", "physics"))
+        sc.set_balance("harness")
+        it.labels = motion_labels.MotionLabels(path="", segments=[motion_labels.Segment("go", 0.0, 1.0, "unit")])
+        assert sc.split_file(it, 1.0)
+        out = str(tmp_path / "out")
+        names = ["walk_01", "walk_02"]
+        assert [os.path.basename(p) for p in win._phys_files(it, out, names, ("npz", "physics"), True)] == \
+            ["walk_01_sim.npz", "walk_01_sim.json", "walk_02_sim.npz", "walk_02_sim.json"]
+        res = win._write_saved_as(it, out, names, ("npz", "physics"), True)
+        assert asked and asked[0][1] == "harness" and asked[0][0] is it.robot
+        assert [[os.path.basename(f) for f in p["files"]] for p in res["pieces"]] == \
+            [["walk_01.npz", "walk_01_sim.npz"], ["walk_02.npz", "walk_02_sim.npz"]]
+        j = json.load(open(os.path.join(out, "walk_02_sim.json"), encoding="utf-8"))
+        assert j["motion_start_s"] == 1.0 and j["motion_source"] == os.path.abspath(it.source)
+        assert j["source_sha256"] and j["controller"] == "harness"
+        assert res["physics"]["pieces"][0]["unreal_s"] == 0.2 and 0 < res["physics"]["realistic_pct"] < 100
+        assert not os.path.exists(os.path.join(out, "walk_01_sim.labels.csv"))  # the robot file's labels serve
+        alone = str(tmp_path / "alone")
+        res = win._write_saved_as(it, alone, names, ("physics",), True)
+        assert [os.path.basename(f) for p in res["pieces"] for f in p["files"]] == ["walk_01_sim.npz", "walk_02_sim.npz"]
+        assert os.path.isfile(os.path.join(alone, "walk_01_sim.labels.csv"))
+        assert it.info["saved_as"] == os.path.join(alone, "walk_01_sim.npz")
+        opened = sc.add(os.path.join(out, "walk_01_sim.npz"))
+        APP.processEvents()
+        assert opened.metrics.get("phys_realistic_pct") is not None
+        assert opened.metrics["_problems"].get("unreal") == [(0.2, 0.4)]
+    finally:
+        if win is not None:
+            win.hide()
+            win.deleteLater()
+            QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            APP.processEvents()
+        sc.runner.shutdown()
+        server.stop()
 
 
 def test_select_several_delete_and_reorder(tmp_path, monkeypatch):

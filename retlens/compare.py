@@ -492,6 +492,18 @@ def compute_metrics(item: Item, fk: analysis.FootKinematics | None, limits) -> N
             harness = (pol.get("harness_force_per_body_weight") or {}).get("mean")
             out["phys_harness_pct"] = float("nan") if harness is None else 100 * harness
             out["phys_ok"] = "통과" if pol.get("consistent") else "; ".join(map(_issue_ko, pol.get("issues", []))) or "?"
+    # a MuJoCo result, or a part of one saved as 물리 값 (retlens.sim_export): the ticks a real robot could have measured
+    pct = (item.info.get("signals") or {}).get("realistic_pct") if pol else item.info.get("realistic_pct")
+    if pct is not None and (pol or item.info.get("physics_result")):
+        out["phys_realistic_pct"] = float(pct)
+        try:
+            from .sim_export import unreal_spans
+
+            unreal = unreal_spans(item.source)
+        except Exception:  # the file without its signals, or unreadable: no spans
+            unreal = []
+        if unreal:
+            out["_problems"]["unreal"] = unreal
     item.metrics = out
 
 

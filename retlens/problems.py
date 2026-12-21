@@ -6,7 +6,9 @@ criteria (retlens.data_quality: 자세 어긋남, 관절 한계, 발 뜸, 바닥
     spans(mask, fps)          [(start_s, end_s)] of the runs where mask holds (short gaps bridged)
     problem_spans(flags, fps) {kind: spans} for the kinds in KINDS that have any
 
-Falls are not here: they come from the physics results (MotionScene.falls) and are marked apart.
+Falls are not here: they come from the physics results (MotionScene.falls) and are marked apart. A MuJoCo
+physics result also marks where it is not what a real robot could do ("unreal": more harness than
+configs/physics.yaml report.assist_flag_ratio, the time around a fall; retlens.sim_export.unreal_spans).
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ KINDS = {
     "slip": ("발 미끄러짐", (240, 200, 40)),
     "self_collision": ("몸 겹침", (225, 70, 170)),
     "marker_gap": ("마커 공백", (160, 160, 160)),
+    "unreal": ("현실과 다름", (205, 92, 92)),  # a MuJoCo result: too much harness, a fall around (retlens.sim_export)
 }
 # data_quality criterion -> the kind it marks
 FROM_QUALITY = {"pose": "pose", "joint": "joint_limit", "floating": "floating", "penetration": "penetration",

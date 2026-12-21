@@ -33,5 +33,5 @@ def test_problem_spans_by_kind():
                                   "unknown": slip}, fps)
     assert out == {"slip": [(1.0, 1.5)], "marker_gap": [(0.0, 0.1)]}  # kinds without a span, and others, left out
     assert list(problems.KINDS) == ["pose", "joint_limit", "floating", "penetration", "slip", "self_collision",
-                                    "marker_gap"]
+                                    "marker_gap", "unreal"]  # unreal: a MuJoCo result's (retlens.sim_export)
     assert set(problems.FROM_QUALITY.values()) <= set(problems.KINDS)

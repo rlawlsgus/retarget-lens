@@ -48,13 +48,13 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QToolButton, QToolTip, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from .. import autolabel, batch, cmu_labels, dataset, motion_labels, problems
+from .. import autolabel, batch, cmu_labels, dataset, human_export, motion_labels, problems, sim_export, units
 from .. import data_quality as dq
 from . import export_dialogs, update_ui
 from . import session as work
 from .. import paths as app_paths  # "paths" is a common local name here
 from .. import settings
-from ..compare import MOTION_EXT, Item, library_files
+from ..compare import MOTION_EXT, Item, library_files, measured_human
 from .scene import (BALANCE, GRAPH_FIXED, METRIC_DESC, METRIC_HELP, METRIC_HELP_FOOTER, METRIC_SECTIONS, PROBLEM_NAMES,
                     RETARGET_NOTE, RETARGET_TIPS, SWING_CLEARANCE_CM, MotionScene, rel, retarget_text,
                     retarget_values)
@@ -3466,9 +3466,8 @@ LABEL_SOURCES = {"file": "파일", "auto": "자동"}  # where a row's labels cam
 # the header's right-click menu (the user's picks are kept)
 BATCH_SHOWN = ("name", "folder", "duration_s", "good_frames_pct", "worst_problem", "qc")
 BATCH_WHEN_FILLED = ("correction", "good_frames_before_pct", "objects", "hand_obj_reach_pct", "labels", "label_segments",
-                     "phys_falls", "phys_first_cause",
-                     "phys_harness_pct", "phys_ok", "phys_error", "error", "props_error", "take_warning",
-                     "file_warnings")
+                     "phys_falls", "phys_first_cause", "phys_harness_pct", "phys_realistic_pct",
+                     "phys_ok", "phys_error", "error", "props_error", "take_warning", "file_warnings")
 
 
 class BatchModel(QAbstractTableModel):
@@ -5921,6 +5920,68 @@ class EditorWindow(QMainWindow):
         self.status(f"{it.label}: {t:.2f}s에서 파일 나누기 · 다른 이름으로 저장하면 파일 {n}개 (Ctrl+Z로 되돌림)", 8000)
         self._refresh_label_actions()
 
+    def split_by_track(self, it: Item, track: str) -> None:
+        """라벨 구간마다 파일 나누기 (MotionScene.split_by_track): one file per segment of the track when saved."""
+        if not self.scene.split_by_track(it, track):
+            self.status(f"{it.label}: 라벨 트랙 '{track}'로 바뀌는 것이 없습니다 (구간이 없거나 이미 그렇게 나눔)", 5000)
+            return
+        n = len(self.scene.parts(it))
+        self.status(f"{it.label}: 라벨 트랙 '{track}'의 구간마다 나눔 · 다른 이름으로 저장하면 파일 {n}개, 이름은 라벨 "
+                    "(구간 밖 시간은 빠짐, Ctrl+Z로 되돌림)", 8000)
+        self._refresh_label_actions()
+
+    def split_units(self, it: Item) -> None:
+        """최소 단위로 나누기 (retlens.units): the units of the kept time found in the background, then put on the
+        motion's 최소단위 label track and split by it (one undo step)."""
+        human = measured_human(it)
+        if human is None or getattr(self, "_finding_units", False):
+            return
+        self._finding_units = True
+        span, dur = self.scene.kept_bounds(it), it.robot.duration
+        labels_then = it.labels
+
+        def work():
+            try:
+                res = units.find_units(human, dur, span)
+                err = None
+            except Exception as e:
+                res, err = None, f"{type(e).__name__}: {e}"
+
+            def finish():
+                self._finding_units = False
+                if err is not None:
+                    QMessageBox.warning(self, "최소 단위로 나누기", f"{it.label}: {err}")
+                    return
+                if it not in self.scene.items:
+                    return
+                if it.labels is not labels_then:  # the labels changed meanwhile: put the units on what is there now
+                    self.status(f"{it.label}: 찾는 동안 라벨이 바뀌어 지금 라벨에 최소단위 트랙을 넣습니다", 5000)
+                found = res["units"]
+                changed = self.scene.apply_units(it, units.segments(found), units.TRACK)
+                text = "\n".join(res["notes"])
+                if not changed:
+                    self.status(f"{it.label}: 최소 단위 {len(found)}개, 이미 그렇게 나뉘어 있습니다", 6000)
+                else:
+                    self.status(f"{it.label}: 최소 단위 {len(found)}개로 나눔 · 다른 이름으로 저장하면 파일 {len(found)}개 "
+                                "(Ctrl+Z로 되돌림)", 10000)
+                    self._refresh_label_actions()
+                if res["kind"] != "carry" and text:
+                    QMessageBox.information(self, "최소 단위로 나누기", f"{it.label}\n\n{text}")
+            self.bridge.gui.emit(finish)
+
+        self.status(f"{it.label}: 최소 단위를 찾는 중 (물체와 손을 재는 데 몇 초)")
+        threading.Thread(target=work, daemon=True, name="units").start()
+
+    def cut_unreal(self, it: Item) -> None:
+        """현실과 다른 구간 잘라내기: the time where the physics result shown is not what a real robot could do
+        (retlens.sim_export.unreal_spans), cut out in one undo step."""
+        unreal = self.scene.problems(it).get("unreal") or []
+        if not self.scene.cut_times(it, unreal, f"현실과 다른 구간 잘라내기 ({self.scene.mode_label()})"):
+            self.status(f"{it.label}: 잘라낼 것이 없습니다 (이미 잘라냄)", 5000)
+            return
+        self.status(f"{it.label}: 현실과 다른 구간 {len(unreal)}곳을 잘라냄 ({self.scene.mode_label()}, Ctrl+Z로 되돌림)", 8000)
+        self._refresh_label_actions()
+
     def cut_menu(self, m: QMenu, it: Item) -> None:
         """The motion's right-click 시간 잘라내기·나누기 entries."""
         rng = self._range()
@@ -5935,6 +5996,11 @@ class EditorWindow(QMainWindow):
         a.setEnabled(inside)
         a = m.addAction(f"처음부터 재생 위치({t:.2f}s)까지 잘라내기", lambda: self.cut_playhead(it, False))
         a.setEnabled(inside)
+        unreal = self.scene.problems(it).get("unreal") if self.scene.physics_on else None
+        if unreal:
+            secs = sum(b - a for a, b in unreal)
+            a = m.addAction(f"현실과 다른 구간 잘라내기 ({len(unreal)}곳, {secs:.1f}초)", lambda: self.cut_unreal(it))
+            a.setToolTip("물리 결과에서 보조 힘이 체중의 20%를 넘거나 넘어진 앞뒤라, 실제 로봇은 이렇게 움직이지 못하는 시간")
         m.addSeparator()
         a = m.addAction(f"재생 위치({t:.2f}s)에서 파일 나누기", lambda: self.split_file_here(it))
         a.setEnabled(inside)
@@ -5945,6 +6011,18 @@ class EditorWindow(QMainWindow):
                         lambda: self.scene.unsplit(it, near) and self._refresh_label_actions())
             m.addAction(f"나누기 모두 빼기 ({len(splits)}곳)",
                         lambda: self.scene.unsplit(it) and self._refresh_label_actions())
+        a = m.addAction("최소 단위로 나누기 (운반 하나씩)", lambda: self.split_units(it))
+        a.setToolTip("물체를 집어 옮겨 놓는 일 하나마다 파일 하나로 나눕니다. 나누는 곳은 두 운반 사이에서 몸이 가장 "
+                     f"멈춘 순간입니다. 단위는 '{units.TRACK}' 라벨 트랙에 들어가고(물체와 손은 메모 칸), 잘라낸 시간 안쪽만 봅니다")
+        a.setEnabled(measured_human(it) is not None and not getattr(self, "_finding_units", False))
+        tracks = list(dict.fromkeys(s.track for s in it.labels.segments)) if it.labels is not None else []
+        if tracks:
+            sub = m.addMenu("라벨 구간마다 파일 나누기")
+            sub.setToolTip("고른 라벨 트랙의 구간마다 파일 하나로 나눕니다. 구간 밖 시간은 잘라내고, 파일 이름은 라벨로 채웁니다")
+            for tr in tracks:
+                n = len(human_export.track_parts(it.labels, tr, it.robot.fps, it.robot.duration))
+                a = sub.addAction(f"{tr or '(트랙 없음)'} ({n}구간)", lambda tr=tr: self.split_by_track(it, tr))
+                a.setEnabled(n > 0)
         m.addSeparator()
         a = m.addAction("잘라낸 시간 모두 취소", lambda: self.scene.clear_cuts(it) and self._refresh_label_actions())
         a.setEnabled(bool(self.scene.cut_spans(it)))
@@ -5963,11 +6041,17 @@ class EditorWindow(QMainWindow):
             dlg = export_dialogs.SaveMotionAsDialog(
                 self, self.settings, it.label, it.robot.duration, kept, sc.cut_spans(it),
                 os.path.join(os.path.dirname(it.source), "retlens_export"), self._save_as_name(it),
-                splits=sc.split_points(it))
+                splits=sc.split_points(it), hints=self._part_label_names(it, kept))
             if dlg.exec() != QDialog.Accepted:
                 return
             out, names, formats = dlg.folder.path(), dlg.names(), dlg.formats.value()
+            why = self._human_save_problem(it, formats) or self._phys_save_problem(it, formats)
+            if why:
+                QMessageBox.warning(self, "다른 이름으로 저장", why)
+                continue
             files = export_dialogs.save_as_files(out, names, formats, dlg.labels.isChecked() and lab is not None)
+            files += self._human_files(it, out, names, formats, dlg.labels.isChecked() and lab is not None)
+            files += self._phys_files(it, out, names, formats, dlg.labels.isChecked() and lab is not None)
             owner = self._owner_of(files)
             if owner is not None:
                 QMessageBox.warning(self, "다른 이름으로 저장", f"{owner.label}의 원본 파일이나 라벨 파일을 덮어쓰게 됩니다."
@@ -5979,15 +6063,53 @@ class EditorWindow(QMainWindow):
                     + (f"\n외 {len(there) - 8}개" if len(there) > 8 else "")) != QMessageBox.Yes:
                 continue
             break
-        try:
-            res = self._write_saved_as(it, out, names, formats, dlg.labels.isChecked(), trim, lab)
-        except Exception as e:
-            QMessageBox.warning(self, "다른 이름으로 저장", f"{type(e).__name__}: {e}")
+        with_labels = dlg.labels.isChecked()
+
+        def done(res):
+            n, secs = len(res["pieces"]), sum(p["duration_s"] for p in res["pieces"])
+            first = it.info["saved_as"]
+            notes = (res.get("human") or {}).get("notes") or []
+            self.status(f"다른 이름으로 저장: {it.label} → {os.path.basename(first)}"
+                        + (f" 외 {n - 1}개" if n > 1 else "") + f" ({secs:.1f}초)"
+                        + (" · 사람 모션 함께" if res.get("human") else "")
+                        + (f" · 물리 값 함께 (현실과 가까움 {res['physics']['realistic_pct']:.0f}%)" if res.get("physics") else "")
+                        + " · 우클릭 > 파일 위치 열기", 10000)
+            if notes:
+                QMessageBox.information(self, "다른 이름으로 저장", "\n".join(notes))
+
+        if not {export_dialogs.HUMAN_FORMAT, export_dialogs.PHYS_FORMAT} & set(formats):  # robot files only: here
+            try:
+                res = self._write_saved_as(it, out, names, formats, with_labels, trim, lab)
+            except Exception as e:
+                QMessageBox.warning(self, "다른 이름으로 저장", f"{type(e).__name__}: {e}")
+                return
+            done(res)
             return
-        n, secs = len(res["pieces"]), sum(p["duration_s"] for p in res["pieces"])
-        first = it.info["saved_as"]
-        self.status(f"다른 이름으로 저장: {it.label} → {os.path.basename(first)}"
-                    + (f" 외 {n - 1}개" if n > 1 else "") + f" ({secs:.1f}초) · 우클릭 > 파일 위치 열기", 10000)
+        if getattr(self, "_saving_all", False):
+            self.status("다른 이름으로 저장하는 중입니다", 4000)
+            return
+        self._saving_all = True  # the person's file (an FBX through Blender) can take a while: in the background
+
+        def work():
+            try:
+                res = self._write_saved_as(it, out, names, formats, with_labels, trim, lab,
+                                           progress=lambda t: self.bridge.gui.emit(lambda t=t: self.status(t)))
+            except Exception as e:
+                err = f"{type(e).__name__}: {e}"
+
+                def failed():
+                    self._saving_all = False
+                    QMessageBox.warning(self, "다른 이름으로 저장", err)
+                self.bridge.gui.emit(failed)
+                return
+
+            def finish():
+                self._saving_all = False
+                done(res)
+            self.bridge.gui.emit(finish)
+
+        self.status(f"다른 이름으로 저장 중: {it.label} (사람 모션 함께)")
+        threading.Thread(target=work, daemon=True, name="save-as").start()
 
     def _save_as_name(self, it: Item) -> str:
         """다른 이름으로 저장's default name: the file's, _trim when cut time leaves one file."""
@@ -6004,19 +6126,123 @@ class EditorWindow(QMainWindow):
         keys = {_file_key(p) for p in files}
         return next((it for it in list(self.scene.items) if self._own_files(it) & keys), None)
 
-    def _write_saved_as(self, it: Item, out: str, names, formats, labels: bool, trim=None, lab=None) -> dict:
+    @staticmethod
+    def _human_save_problem(it: Item, formats) -> str | None:
+        """Why 사람 모션 cannot be saved with these formats for this motion (None: it can, or it was not asked)."""
+        if export_dialogs.HUMAN_FORMAT not in formats:
+            return None
+        human = measured_human(it)
+        why = human_export.why_not(human)
+        if why:
+            return f"{it.label}: 사람 모션을 저장할 수 없습니다. {why}"
+        if human_export.kind_of(human) == "amass" and "npz" in formats:
+            return (f"{it.label}: AMASS 사람 모션(npz)과 로봇 npz는 이름이 같아 한 폴더에 함께 저장할 수 없습니다. 형식을 "
+                    "하나만 고르거나 따로 저장하세요")
+        return None
+
+    @staticmethod
+    def _human_files(it: Item, out: str, names, formats, labels: bool) -> list[str]:
+        """The files 사람 모션 adds to 다른 이름으로 저장 (none when not asked)."""
+        if export_dialogs.HUMAN_FORMAT not in formats:
+            return []
+        return human_export.planned_files(measured_human(it), out, names, labels)
+
+    def _phys_save_problem(self, it: Item, formats) -> str | None:
+        """Why 물리 값 cannot be saved for this motion with the window's 균형 제어 (None: it can, or it was not asked)."""
+        if export_dialogs.PHYS_FORMAT not in formats:
+            return None
+        sc = self.scene
+        if sc.is_sim_result(it):
+            return f"{it.label}: 이미 물리 결과입니다. 물리 값은 원래 모션을 열어 저장하세요"
+        if sc.balance == "isaac":
+            return "물리 값은 MuJoCo 결과로 씁니다. 물리 > 균형 제어를 MuJoCo 쪽(보조 힘, 없음, GMT)으로 바꾸세요"
+        why = sc.robot_physics_problem(sc.balance) or sc.policy.problem(sc.balance)
+        return f"{it.label}: 물리 값을 저장할 수 없습니다. {why}" if why else None
+
+    @staticmethod
+    def _phys_files(it: Item, out: str, names, formats, labels: bool) -> list[str]:
+        """The files 물리 값 adds to 다른 이름으로 저장 (none when not asked; the labels beside them when nothing else
+        is written)."""
+        if export_dialogs.PHYS_FORMAT not in formats:
+            return []
+        alone = not [f for f in formats if f != export_dialogs.PHYS_FORMAT]
+        return sim_export.planned_files(out, names) + (
+            [os.path.join(out, n + sim_export.SUFFIX + ".labels.csv") for n in names] if alone and labels else [])
+
+    def _part_label_names(self, it: Item, parts) -> list[str] | None:
+        """File names for 다른 이름으로 저장's parts when they are exactly the segments of one label track (라벨 구간마다
+        나누기): their labels (human_export.label_names); None otherwise."""
+        lab = it.labels
+        if lab is None or len(parts) < 2:
+            return None
+        tol = 0.5 / it.robot.fps
+        for track in dict.fromkeys(s.track for s in lab.segments if s.track != units.TRACK):  # units: <name>_01...
+            segs = human_export.track_parts(lab, track, it.robot.fps, it.robot.duration)
+            if len(segs) == len(parts) and all(abs(a - s[0]) < tol and abs(b - s[1]) < tol
+                                               for (a, b), s in zip(parts, segs)):
+                return human_export.label_names([s[2] for s in segs])
+        return None
+
+    def _write_saved_as(self, it: Item, out: str, names, formats, labels: bool, trim=None, lab=None,
+                        progress=None) -> dict:
         """Write the motion as 다른 이름으로 저장 does (any thread): trim / lab are its (cuts, splits) and labels as the
-        dialog showed them (now when not given). 파일 위치 열기 opens the first file from now on, and that trim counts
-        as saved (MotionScene.trim_unsaved)."""
+        dialog showed them (now when not given). formats: robot formats (dataset.FORMATS) and/or 사람 모션
+        (export_dialogs.HUMAN_FORMAT: the person's own file cut the same way, retlens.human_export, beside the robot
+        files under the same names, one <name>.json for both; progress(text) hears how it goes). 파일 위치 열기 opens the
+        first file from now on, and that trim counts as saved (MotionScene.trim_unsaved)."""
         sc = self.scene
         cuts, splits = trim if trim is not None else sc._trim(it)
         lab = lab if trim is not None else it.labels
         os.makedirs(out, exist_ok=True)
-        res = dataset.export_motion(
-            it.robot, out, names[0], labels=lab if labels else None, removed=cuts,
-            splits=splits, names=names, exact_name=True, formats=formats, limits=sc.limits, source=it.source,
-            fk=sc.fk, info={"retarget": it.retarget or None, "kind": it.kind, "source_sha256": dataset.sha256(it.source),
-                            "saved_as": True})
+        robot_formats = tuple(f for f in formats if f not in (export_dialogs.HUMAN_FORMAT, export_dialogs.PHYS_FORMAT))
+        info = {"retarget": it.retarget or None, "kind": it.kind, "source_sha256": dataset.sha256(it.source),
+                "saved_as": True}
+        res = None
+        if robot_formats:
+            res = dataset.export_motion(
+                it.robot, out, names[0], labels=lab if labels else None, removed=cuts,
+                splits=splits, names=names, exact_name=True, formats=robot_formats, limits=sc.limits,
+                source=it.source, fk=sc.fk, info=info)
+        if export_dialogs.HUMAN_FORMAT in formats:
+            fps = it.robot.fps  # the parts on the robot's frames, as the robot files have them (never rounded times)
+            plan = dataset.pieces(it.robot.num_frames, fps, None, [], None, cuts, splits)
+            parts = [(i0 / fps, i1 / fps) for i0, i1 in plan["ranges"]]
+            hres = human_export.save_human(
+                measured_human(it), out, names, parts, labels=lab if labels and not robot_formats else None,
+                merge_json=bool(robot_formats), removed=cuts, splits=splits,
+                avoid=[f for p in (res or {}).get("pieces", ()) for f in p["files"]],
+                info={**info, **({"motion_file": os.path.abspath(it.source)} if it.info.get("solved_motion") else {})},
+                progress=progress)
+            if res is None:
+                res = {"pieces": hres["pieces"], "dropped": [], "cut_s": 0.0, "short_s": 0.0, "by_kind": {}}
+            else:
+                by_name = {p["name"]: p for p in hres["pieces"]}
+                for p in res["pieces"]:
+                    p["files"] = p["files"] + by_name.get(p["name"], {}).get("files", [])
+            res["human"] = hres
+        if export_dialogs.PHYS_FORMAT in formats:
+            if progress is not None:
+                progress(f"물리 값: {it.label} MuJoCo 계산 ({sc.key_label(sc.balance)})")
+            sim = sc.policy.result(it.robot, sc.balance, info={
+                "label": it.label, "kind": it.kind, "source": it.source, **(it.retarget or {})})
+            fps = it.robot.fps
+            plan = dataset.pieces(it.robot.num_frames, fps, None, [], None, cuts, splits)
+            parts = [(i0 / fps, i1 / fps) for i0, i1 in plan["ranges"]]
+            alone = res is None
+            pres = sim_export.save_parts(
+                sim, out, names, parts, info={**info, "motion_source": os.path.abspath(it.source)},
+                avoid=[f for p in (res or {}).get("pieces", ()) for f in p["files"]],
+                labels=lab if labels and alone else None)
+            if res is None:
+                res = {"pieces": [{**p, "duration_s": round(p["end_s"] - p["start_s"], 4)} for p in pres],
+                       "dropped": [], "cut_s": 0.0, "short_s": 0.0, "by_kind": {}}
+            else:
+                by_name = {p["name"]: p for p in pres}
+                for p in res["pieces"]:
+                    p["files"] = p["files"] + by_name.get(p["name"], {}).get("files", [])
+            ticks = sum(p["ticks"] for p in pres)
+            res["physics"] = {"pieces": pres, "result": sim, "controller": sc.balance,
+                              "realistic_pct": round(sum(p["realistic_pct"] * p["ticks"] for p in pres) / max(ticks, 1), 1)}
         first = next((f for p in res["pieces"] for f in p["files"][:1]), None)
         it.info["saved_as"] = os.path.abspath(first or out)
         sc.trim_saved[it] = (tuple(cuts), tuple(splits))
@@ -6063,8 +6289,15 @@ class EditorWindow(QMainWindow):
                 return
             out, formats, labels = dlg.folder.path(), dlg.formats.value(), dlg.labels.isChecked()
             jobs = [(it, fs) for it, fs in zip(items, dlg.files()) if fs]
+            why = [w for it, _fs in jobs for w in [self._human_save_problem(it, formats) or
+                                                   self._phys_save_problem(it, formats)] if w]
+            if why:
+                QMessageBox.warning(self, title, "\n".join(why[:10]) + (f"\n… 외 {len(why) - 10}개" if len(why) > 10 else ""))
+                continue
             files = [(it, p) for it, fs in jobs
-                     for p in export_dialogs.save_as_files(out, fs, formats, labels and snap[id(it)][1] is not None)]
+                     for p in export_dialogs.save_as_files(out, fs, formats, labels and snap[id(it)][1] is not None)
+                     + self._human_files(it, out, fs, formats, labels and snap[id(it)][1] is not None)
+                     + self._phys_files(it, out, fs, formats, labels and snap[id(it)][1] is not None)]
             own = self._owner_of([p for _it, p in files])  # any open motion's, not only the one written
             if own is not None:
                 QMessageBox.warning(self, "모두 다른 이름으로 저장", f"{own.label}의 원본 파일이나 라벨 파일을 덮어쓰게 "

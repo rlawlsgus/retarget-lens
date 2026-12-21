@@ -47,7 +47,9 @@ The simulated motion file (<clip>_sim.npz, save_result) also carries what the ro
 per 50 Hz tick (SignalRecorder; the keys are in SIGNAL_KEYS): joint velocities and torques, the pelvis
 velocities, an IMU (orientation, gyro, accelerometer) clean and with white Gaussian noise
 (configs/physics.yaml "imu_noise"), each foot's floor contact force, the harness's force, and which
-ticks restart after a fall or stand after the clip. Velocities and the orientation are the tick's start
+ticks restart after a fall or stand after the clip. The harness is no part of a real robot, so each tick also gets
+its share of the body weight (and of the tipping torque) and whether a real robot could have measured it
+("realistic": the harness within configs/physics.yaml report.assist_flag_ratio, no fall around it). Velocities and the orientation are the tick's start
 (the pose's instant); torques, forces, gyro and accelerometer are means over the tick's 20 steps.
 
 The GMT part is a numpy port of the authors' sim2sim.py / utils/motion_lib.py (commit 2a590de):
@@ -104,10 +106,11 @@ KEY_BODIES = ["torso_link", "left_knee_link", "right_knee_link", "left_ankle_rol
               "left_elbow_link", "right_elbow_link", "left_rubber_hand", "right_rubber_hand"]
 CONTROLLERS = ("pd", "harness", "gmt")
 LABELS = {"pd": "제어기 없음 (PD 재생)", "harness": "골반 보조 힘 (PD 재생 + 가상 하네스)", "gmt": "추적 정책 (GMT)"}
-RESULT_VERSION = 5  # bump when run()'s metrics change meaning (cached results are made again; 1: fall diagnosis,
+RESULT_VERSION = 6  # bump when run()'s metrics change meaning (cached results are made again; 1: fall diagnosis,
 # 2: a condition counts as already on only when its run starts with the window; 3: another robot's torque limits
 # also from its motors, mesh feet; 4: a joint's own torque limit wins over its motor's, a normalized motor command
-# is no torque limit, torque_limits_missing; 5: the sim npz carries the signals, SIGNAL_KEYS)
+# is no torque limit, torque_limits_missing; 5: the sim npz carries the signals, SIGNAL_KEYS; 6: the harness's share
+# per tick and realistic)
 
 # what a simulated motion file holds besides the pose (save_result), N ticks at 50 Hz, J = the file's joints
 SIGNAL_KEYS = {
@@ -133,10 +136,20 @@ SIGNAL_KEYS = {
     "foot_contact": "(N, 2) the foot carries more than diagnosis.contact_force_bw of body weight",
     "assist_force": "(N, 3) N, world frame: the harness's force on the pelvis (not on a real robot; 0 without it)",
     "assist_torque": "(N, 3) N m, world frame: the harness's torque",
+    "assist_bw": "(N,) the harness's force over the body weight, mean over the tick (0 without it; its clip mean is "
+                 "물리: 보조 힘 (체중 %))",
+    "assist_torque_bw": "(N,) the harness's torque over body weight x com_height_m (the torque that tips the standing "
+                        "robot over), mean over the tick",
+    "assist_limit": "() configs/physics.yaml report.assist_flag_ratio: more harness than this is not a real robot's",
+    "realistic": "(N,) assist_bw and assist_torque_bw within assist_limit and no fall from 1 s before it to 0.25 s "
+                 "after it (as 데이터셋 내보내기 cuts falls): ticks a real robot could have measured",
+    "body_weight_n": "() N, the robot's weight",
+    "com_height_m": "() m, the robot's centre of mass over its soles in the zero pose",
     "restart": "(N,) the robot was put back on the clip's pose at this tick after a fall (values jump)",
     "in_clip": "(N,) False while standing on the last pose after the clip",
 }
-SIGNALS_VERSION = 1
+SIGNALS_VERSION = 2  # 2: assist_bw, assist_torque_bw, assist_limit, realistic, body_weight_n, com_height_m
+UNREAL_AROUND_FALL_S = (1.0, 0.25)  # not realistic from this long before a fall to this long after (dataset.CutOptions)
 IMU_NOISE = {"orientation_rad": 0.001, "gyro_rad_s": 0.005, "acc_m_s2": 0.05, "seed": 0}  # configs/physics.yaml
 
 # fall diagnosis (retlens/diagnosis.py) at the 50 Hz control rate
@@ -429,6 +442,8 @@ class G1Sim:
         cfg = load_config(physics_config)
         self.diag_cfg = cfg.get("diagnosis") or {}  # without the block: diagnosis.py's defaults, as Isaac's
         self.imu_noise = {**IMU_NOISE, **(cfg.get("imu_noise") or {})}
+        self.assist_limit = float((cfg.get("report") or {}).get("assist_flag_ratio", 0.2))
+        self.com_height = G1_COM_HEIGHT
         if controller in ("pd", "harness"):
             # stiff servos as MuJoCo position actuators (kv integrated implicitly): explicit torque PD
             # with kd 20-40 on light links is unstable at 1 kHz
@@ -655,6 +670,7 @@ class RobotSim(G1Sim):
         self.fall_cfg = fall
         self.diag_cfg = cfg.get("diagnosis") or {}
         self.imu_noise = {**IMU_NOISE, **(cfg.get("imu_noise") or {})}
+        self.assist_limit = float((cfg.get("report") or {}).get("assist_flag_ratio", 0.2))
         self.data = mujoco.MjData(m)
         self.ref_data = mujoco.MjData(m)
         self.dof_q, self.dof_v = m.jnt_qposadr[jid], m.jnt_dofadr[jid]
@@ -662,6 +678,9 @@ class RobotSim(G1Sim):
                                                                      parts.arms[s].lower_body, parts.arms[s].tip_body)]
         self.pelvis = parts.root
         self.weight = self.mass * float(-m.opt.gravity[2])
+        d0 = _zero_data(m)
+        mujoco.mj_comPos(m, d0)
+        self.com_height = float(d0.subtree_com[0][2] - min(_geom_low(m, d0, g) for g in self.feet))
         self.tau_ratio = np.zeros(len(names))
         self.report_cfg = {}
         if controller == "harness":
@@ -669,9 +688,7 @@ class RobotSim(G1Sim):
             a = cfg.get("assist", {})
             wn = 2 * np.pi * float(a.get("pos_hz", 2.0))
             self.h_kp, self.h_kd = self.mass * wn ** 2, 2 * self.mass * wn
-            d0 = _zero_data(m)
-            mujoco.mj_comPos(m, d0)
-            h = float(d0.subtree_com[0][2] - min(_geom_low(m, d0, g) for g in self.feet))
+            h = self.com_height
             k_rot = (self.mass * h) / (G1_MASS * G1_COM_HEIGHT)  # as stiff against its tipping as the G1's
             self.h_kp_rot = float(a.get("rot_stiffness", 300.0)) * k_rot
             self.h_kd_rot = float(a.get("rot_damping", 30.0)) * k_rot
@@ -747,7 +764,7 @@ class SignalRecorder:
                 b = int(m.body_parentid[b])
         self.rec = {k: [] for k in ("time_s", "joint_vel", "root_lin_vel", "root_ang_vel", "imu_quat_wxyz",
                                     "imu_gyro", "imu_acc", "joint_torque", "foot_force", "assist_force",
-                                    "assist_torque", "restart", "in_clip")}
+                                    "assist_torque", "assist_bw", "assist_torque_bw", "restart", "in_clip")}
         self._v6, self._a6, self._f6, self._q4 = np.zeros(6), np.zeros(6), np.zeros(6), np.zeros(4)
 
     def begin(self, t: float, restart: bool, in_clip: bool) -> None:
@@ -761,6 +778,7 @@ class SignalRecorder:
         self.n, self.quat = 0, None
         self.gyro, self.acc, self.feet = np.zeros(3), np.zeros(3), np.zeros((2, 3))
         self.tau, self.f, self.tq = np.zeros(len(sim.dof_v)), np.zeros(3), np.zeros(3)
+        self.fn = self.tn = 0.0  # sizes of the harness's force and torque (the mean of the vectors can cancel out)
 
     def step(self) -> None:
         mj, sim = self.mj, self.sim
@@ -776,6 +794,8 @@ class SignalRecorder:
         self.tau += d.qfrc_actuator[sim.dof_v]
         self.f += d.xfrc_applied[sim.pelvis, :3]
         self.tq += d.xfrc_applied[sim.pelvis, 3:]
+        self.fn += float(np.linalg.norm(d.xfrc_applied[sim.pelvis, :3]))
+        self.tn += float(np.linalg.norm(d.xfrc_applied[sim.pelvis, 3:]))
         if d.ncon:
             c = d.contact
             g1, g2 = c.geom1, c.geom2
@@ -798,17 +818,34 @@ class SignalRecorder:
         r["foot_force"].append(self.feet / n)
         r["assist_force"].append(self.f / n)
         r["assist_torque"].append(self.tq / n)
+        r["assist_bw"].append(self.fn / n / self.sim.weight)
+        r["assist_torque_bw"].append(self.tn / n / (self.sim.weight * self.sim.com_height))
 
-    def signals(self) -> dict:
+    def signals(self, falls=()) -> dict:
+        """The recorded signals (SIGNAL_KEYS); falls: the times (s) the robot fell, in the clip and after it."""
         sim = self.sim
         out = {k: np.array(v) for k, v in self.rec.items()}
         share = float(sim.diag_cfg.get("contact_force_bw", 0.05))
         out["foot_contact"] = out["foot_force"][..., 2] > share * sim.weight
+        out.update(realistic_ticks(out["time_s"], out["assist_bw"], out["assist_torque_bw"], sim.assist_limit, falls),
+                   assist_limit=np.float64(sim.assist_limit), body_weight_n=np.float64(sim.weight),
+                   com_height_m=np.float64(sim.com_height))
         out["foot_names"] = np.array(list(sim.foot_names))
         out["imu_site"] = np.array(self.imu)
         out["joint_torque_limit"] = np.asarray(sim.tau_lim, dtype=float)
         out["imu_noise"] = dict(sim.imu_noise)
         return out
+
+
+def realistic_ticks(time_s, assist_bw, assist_torque_bw, limit: float, falls=()) -> dict:
+    """{"realistic": (N,) bool} (SIGNAL_KEYS): the harness within limit (of body weight; its torque of the tipping
+    torque) and no fall from UNREAL_AROUND_FALL_S[0] before it to [1] after it."""
+    t = np.asarray(time_s, dtype=float)
+    ok = (np.asarray(assist_bw) <= limit) & (np.asarray(assist_torque_bw) <= limit)
+    before, after = UNREAL_AROUND_FALL_S
+    for f in falls:
+        ok &= ~((t >= f - before - 1e-9) & (t < f + after - 1e-9))
+    return {"realistic": ok}
 
 
 def _quat_wxyz_mul(a, b):
@@ -1040,7 +1077,7 @@ def run(sim: G1Sim, ref: Reference, hold_s: float = 1.0, grace_s: float = 0.5, h
                                        len(falls), metrics["torque_saturated_ratio"]))
     metrics.update(fall_diagnosis(sim, probe, fall_ticks, hold_ticks, causes, hold_causes, probe_error))
     return Result(sim.controller, np.array(times), np.array(roots), np.array(quats), np.array(dofs), metrics,
-                  list(sim.joint_names), rec.signals())
+                  list(sim.joint_names), rec.signals(falls + hold_falls))
 
 
 def _plain(x):
@@ -1157,6 +1194,16 @@ def signal_arrays(res: Result, joint_names: list[str], seed: int) -> dict:
             for k, v in out.items()}
 
 
+def realistic_summary(arrays: dict) -> dict:
+    """{"realistic_pct", "assist_limit"} of a simulated motion's signals inside the clip (in_clip), for its json."""
+    if "realistic" not in arrays:
+        return {}
+    clip = np.asarray(arrays.get("in_clip", np.ones(len(arrays["realistic"]), bool)), dtype=bool)
+    ok = np.asarray(arrays["realistic"], dtype=bool)[clip]
+    return {"realistic_pct": round(100.0 * float(ok.mean()), 1) if ok.size else None,
+            "assist_limit": float(arrays["assist_limit"])}
+
+
 def save_result(res: Result, out_npz: str, joint_names: list[str], info: dict) -> str:
     os.makedirs(os.path.dirname(os.path.abspath(out_npz)), exist_ok=True)
     name = os.path.splitext(os.path.basename(out_npz))[0]
@@ -1165,7 +1212,8 @@ def save_result(res: Result, out_npz: str, joint_names: list[str], info: dict) -
     arrays = signal_arrays(res, joint_names, seed)
     result_motion(res, name, joint_names).save_npz(out_npz, arrays)
     extra = {"signals": {"keys": {k: SIGNAL_KEYS[k] for k in SIGNAL_KEYS if k in arrays},
-                         "imu": str(arrays["imu_site"]), "fps": 1.0 / CONTROL_DT}} if arrays else {}
+                         "imu": str(arrays["imu_site"]), "fps": 1.0 / CONTROL_DT,
+                         **realistic_summary(arrays)}} if arrays else {}
     with open(os.path.splitext(out_npz)[0] + ".json", "w", encoding="utf-8") as f:
         json.dump({**info, "policy_replay": res.metrics, **extra}, f, ensure_ascii=False, indent=1)
     return out_npz

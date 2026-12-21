@@ -77,7 +77,7 @@ COLUMNS = [
     ("objects", "물체", "{}"), ("hand_obj_reach_pct", "물체 닿음 (%)", "{:.0f}"),
     ("labels", "라벨", "{}"), ("label_segments", "라벨 구간", "{}"),
     ("phys_falls", "물리 넘어짐", "{}"), ("phys_first_cause", "첫 넘어짐 원인", "{}"),
-    ("phys_harness_pct", "보조 힘 (%)", "{:.0f}"), ("phys_ok", "물리 판정", "{}"), ("phys_error", "물리 오류", "{}"),
+    ("phys_harness_pct", "보조 힘 (%)", "{:.0f}"), ("phys_realistic_pct", "현실과 가까움 (%)", "{:.0f}"), ("phys_ok", "물리 판정", "{}"), ("phys_error", "물리 오류", "{}"),
     ("kind", "종류", "{}"), ("error", "오류", "{}"), ("take_warning", "촬영 주의", "{}"), ("file_warnings", "파일 주의", "{}"),
     ("props_error", "물체 파일 오류", "{}"), ("file", "파일", "{}"),
 ]
@@ -510,16 +510,66 @@ class Batch:
 
         return problem("harness", robot=self.opts.robot) or None
 
-    def _physics_raw(self, robot) -> dict:
-        """One MuJoCo harness run (retlens.policy_replay "harness") of a robot motion: its metrics."""
+    def policy_cache(self) -> str:
+        """Where MuJoCo results are kept: beside this cache ("policy"), so the default is the window's (physics mode
+        and 일괄 처리 share their runs, retlens.policy_runner.result_key)."""
+        return os.path.join(os.path.dirname(os.path.abspath(self.cache_dir)), "policy")
+
+    def sim_file(self, robot) -> str:
+        """The MuJoCo harness result file of a robot motion (retlens.policy_replay.save_result: the simulated pose and
+        its 50 Hz signals), from the shared cache or run now."""
+        from . import policy_runner as prn
+
+        path = prn.result_path(self.policy_cache(), robot, "harness", prn.result_key(robot, "harness", self.opts.robot))
+        if not prn.complete(path):
+            self._run_harness(robot, path)
+        return path
+
+    def _run_harness(self, robot, path: str | None = None):
+        """One MuJoCo harness run (retlens.policy_replay "harness") of a robot motion, saved to path when given (and
+        the run recorded its signals)."""
         from . import policy_replay as pr
         from .robot_profile import load as load_robot
 
-        g1 = load_robot(self.opts.robot).builtin
+        prof = load_robot(self.opts.robot)
         if self._sim is None:  # the G1 on GMT's model; another robot on its own (policy_replay.RobotSim)
-            self._sim = pr.G1Sim(pr.gmt_paths()["model"], "harness") if g1 else pr.RobotSim(self.opts.robot, "harness")
-        ref = pr.Reference.from_motion(robot, joints=None if g1 else self._sim.joint_names)
-        return pr.run(self._sim, ref, hold_s=1.0).metrics
+            self._sim = pr.G1Sim(pr.gmt_paths()["model"], "harness") if prof.builtin else pr.RobotSim(self.opts.robot, "harness")
+        ref = pr.Reference.from_motion(robot, joints=None if prof.builtin else self._sim.joint_names)
+        res = pr.run(self._sim, ref, hold_s=1.0)
+        if path and getattr(res, "signals", None):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            from .policy_runner import MODEL_TEXT
+
+            model = self._sim.model_text() if isinstance(self._sim, pr.RobotSim) else MODEL_TEXT
+            pr.save_result(res, path, list(robot.joint_names), {
+                "controller_label": pr.LABELS["harness"], "model": model + ", robot self-collision off",
+                "made_by": "RetLens 데이터셋 일괄 처리 (retlens/batch.py)"})
+        return res
+
+    def _physics_raw(self, robot) -> dict:
+        """One MuJoCo harness run (retlens.policy_replay "harness") of a robot motion: its metrics, with "_unreal" (the
+        spans a real robot could not do, retlens.sim_export.unreal_spans) and "_realistic_pct" when it recorded its
+        signals. From the shared cache when the window or an earlier batch ran it."""
+        from . import policy_replay as pr
+        from . import policy_runner as prn
+        from . import sim_export
+
+        path = prn.result_path(self.policy_cache(), robot, "harness", prn.result_key(robot, "harness", self.opts.robot))
+        if prn.complete(path):
+            try:
+                arrays, meta = sim_export.load(path)
+                return {**meta["policy_replay"], "_unreal": sim_export.unreal_spans(arrays),
+                        "_realistic_pct": (meta.get("signals") or {}).get("realistic_pct")}
+            except Exception:  # an older result: run again
+                pass
+        res = self._run_harness(robot, path)
+        m = dict(res.metrics)
+        sig = getattr(res, "signals", None)
+        if sig and "realistic" in sig:
+            arrays = {**sig, "fps": 1.0 / pr.CONTROL_DT}
+            m["_unreal"] = sim_export.unreal_spans(arrays)
+            m["_realistic_pct"] = pr.realistic_summary(sig).get("realistic_pct")
+        return m
 
     def _physics(self, robot) -> dict:
         """The MuJoCo harness check (retlens.policy_replay "harness") of the retarget."""
@@ -540,6 +590,9 @@ class Batch:
         missing = m.get("torque_limits_missing")  # joints given 1000 N m: their torque saturation is not judged
         return {"phys_falls": m["falls"], "phys_fall_times_s": list(m.get("fall_times_s") or []),
                 "phys_harness_pct": None if pull is None else round(100 * pull, 1),
+                # where a real robot could not do it (too much harness, a fall around): 데이터셋 내보내기 cuts "unreal"
+                "phys_realistic_pct": m.get("_realistic_pct"),
+                "phys_unreal_spans": [list(s) for s in m.get("_unreal") or []],
                 "phys_saturated_pct": round(100 * m["torque_saturated_ratio"], 1),
                 "phys_torque_limits_missing": int(missing) if missing else None,
                 "phys_ok": "통과" if m.get("consistent") else "; ".join(map(_issue_ko, m.get("issues", []))),

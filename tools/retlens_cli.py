@@ -18,6 +18,8 @@ batch / export: also a physics check that failed).
        --smooth HZ, --foot-flat, --swing-clearance CM, --optimize and --self-collision for human ones)
     retlens-cli autolabel FILE [FILE ...] [--rules R.yaml] [--out DIR]   # 자동 라벨 by a rule file (no retargeting)
     retlens-cli summary FILE|DIR ... [--rules R.yaml] [--csv OUT.csv]   # 데이터셋 요약: length, label time, objects
+    retlens-cli cut FILE [...] --out DIR [--range S E] [--remove S E] [--split T,T] [--by-track TRACK]
+                                            # 사람 모션 저장: human pieces in their own format + labels (no retargeting)
     retlens-cli batch FILE|DIR ... [--physics] [--auto-correct] [--rules R.yaml] [--csv OUT.csv]
                                             # 일괄 처리: retarget (each with its 추천 보정: --auto-correct) + measure
     retlens-cli export FILE|DIR ... --out DIR [--qc WARN] [--physics] [--cut] [--formats npz,csv,pkl]
@@ -170,6 +172,10 @@ def run(args) -> dict:
         return _Exit(out, 1) if failed and failed == len(files) else _Exit(out, 2) if failed else out
     if c == "autolabel":
         return autolabel(args)
+    if c == "cut":
+        return cut(args)
+    if c == "units":
+        return find_units(args)
     if c == "summary":
         return summary(args)
     if c == "batch":
@@ -255,7 +261,11 @@ def run(args) -> dict:
                 done = api_core.wait_jobs(scene, args.timeout)
                 why = _physics_failed(scene, item, done, args.timeout)
                 out = {"finished": done, **api_core.item_info(scene, item)}
-                return _Exit({**out, "error": why}, 1) if why else out
+                if why:
+                    return _Exit({**out, "error": why}, 1)
+                if args.out:  # 물리 값: the MuJoCo result saved as <name>_sim.npz + .json (retlens.sim_export)
+                    out["sim_file"] = _save_sim(scene, item, args)
+                return out
             scene.set_physics(bool(args.physics), "cli")
             if args.physics:
                 why = _physics_failed(scene, item, api_core.wait_jobs(scene, args.timeout), args.timeout)
@@ -276,6 +286,22 @@ def run(args) -> dict:
     finally:
         scene.shutdown()
         scene.server.stop()
+
+
+def _save_sim(scene, item, args) -> str:
+    """physics --out: the shown MuJoCo result of item (all of it) as <--name or the motion's>_sim.npz in --out."""
+    from retlens import sim_export
+
+    shown = scene.shown(item)
+    if not shown.info.get("policy_replay"):
+        raise RuntimeError("--out saves MuJoCo results only (--balance harness, pd or gmt)")
+    name = args.name or os.path.splitext(os.path.basename(item.source))[0]
+    if name.endswith(sim_export.SUFFIX):  # a result opened as it is: not <name>_sim_sim
+        name = name[: -len(sim_export.SUFFIX)]
+    src = shown.info.get("motion_source") or item.source
+    (part,) = sim_export.save_parts(shown.source, args.out, [name], [(0.0, float(item.robot.duration))],
+                                    info={"motion_source": os.path.abspath(src)})
+    return part["files"][0]
 
 
 def _physics_failed(scene, item, done: bool, timeout: float) -> str | None:
@@ -367,7 +393,7 @@ def export(args) -> dict:
     out = {"out": os.path.abspath(args.out), "manifest": os.path.join(os.path.abspath(args.out), dataset.MANIFEST),
            "totals": m["totals"], "excluded": m["excluded"],
            "clips": [{**{k: c.get(k) for k in ("files", "source", "start_s", "end_s", "duration_s", "qc", "labels")},
-                      **{k: c[k] for k in ("phys_error", "file_warnings") if c.get(k)}} for c in m["clips"]]}
+                      **{k: c[k] for k in ("physics", "phys_error", "file_warnings") if c.get(k)}} for c in m["clips"]]}
     errors = sum(e["reason"].startswith(("읽지 못함", "내보내기 실패", "물리 검사 실패")) for e in m["excluded"])
     unchecked = m["totals"].get("phys_errors") or 0  # let in by --allow-falls although physics could not say
     out = api_core.jsonable(out)
@@ -542,6 +568,126 @@ def autolabel(args) -> dict:
                  1 if out and failed == len(out) else 2 if failed else 0)
 
 
+def cut(args) -> dict:
+    """사람 모션 저장 without a window: each human motion file cut to the parts asked for and written in its own format
+    (retlens.human_export: BVH, FBX with its take's prop files, AMASS npz) with its labels and a json per part, no
+    retargeting. Parts: the whole motion, --range of it, without the --remove spans, cut again at the --split times;
+    with --by-track one part per segment of that label track, named by its label; with --units one part per
+    최소 단위 (retlens.units: a carry each), named <name>_01..., the units in the 최소단위 label track. Exit code 1
+    when no motion could be cut, 2 when some could not."""
+    from retlens import human_export as hx
+    from retlens import motion_labels
+    from retlens.compare import find_take, load_skeleton
+
+    if args.name and len(args.files) > 1:
+        raise ValueError("--name은 파일 하나일 때만 씁니다")
+    if args.by_track and (args.remove or args.split):
+        raise ValueError("--by-track은 --remove / --split과 함께 쓰지 않습니다 (라벨 구간이 곧 조각)")
+    if args.units and (args.by_track or args.remove or args.split):
+        raise ValueError("--units는 --by-track / --remove / --split과 함께 쓰지 않습니다 (최소 단위가 곧 조각)")
+    out_dir = os.path.abspath(args.out)
+    rows, planned = [], {}
+    for f in args.files:
+        _log(f"cutting {f}")
+        row = {"file": os.path.abspath(f)}
+        try:
+            src, also = f, []
+            if f.lower().endswith(".c3d"):
+                src = find_take(f)
+                if src is None:
+                    raise ValueError("C3D에는 마커만 있습니다. 같은 촬영의 BVH·FBX·AMASS가 같은 폴더에 있어야 합니다")
+                row["solved_motion"], also = src, [src]
+            human = load_skeleton(src, smpl_model_dir=_smpl(), props=not args.no_props)
+            fps, dur = human.fps, human.duration
+            lab = None
+            if args.labels:
+                lab = motion_labels.load(args.labels, src, fps, dur, table=os.path.basename(args.labels).lower()
+                                         in motion_labels.FOLDER_TABLES)
+                if lab is None:
+                    raise ValueError(f"{args.labels}: 이 모션의 라벨이 없습니다")
+            elif not args.no_labels or args.by_track:
+                lab = motion_labels.load_for(f, fps, dur, also=also)
+            if lab is not None and lab.error:
+                raise ValueError(f"라벨 파일을 쓸 수 없습니다: {lab.error}")
+            stem = args.name or os.path.splitext(os.path.basename(f))[0]
+            if args.by_track:
+                segs = hx.track_parts(lab, args.by_track, fps, dur) if lab is not None else []
+                if args.range:
+                    lo, hi = args.range
+                    segs = [(max(a, lo), min(b, hi), t) for a, b, t in segs if min(b, hi) - max(a, lo) > 0.5 / fps]
+                if not segs:
+                    raise ValueError(f"라벨 트랙 '{args.by_track}'에 구간이 없습니다"
+                                     + ("" if lab is not None else " (라벨 파일 없음)"))
+                parts = [(a, b) for a, b, _t in segs]
+                names = hx.label_names([t for _a, _b, t in segs])
+                names = [f"{args.name}_{n}" for n in names] if args.name else names
+            elif args.units:
+                from retlens import units as un
+
+                found = un.find_units(human, dur, tuple(args.range) if args.range else None)
+                if not found["units"]:
+                    raise ValueError("; ".join(found["notes"]))
+                parts = [(u["start_s"], u["end_s"]) for u in found["units"]]
+                names = hx.numbered(stem, len(parts))
+                row.update({"units": found["units"], "unit_notes": found["notes"]})
+                if not args.no_labels:  # the units go with the labels, in their own track
+                    keep = [s for s in (lab.segments if lab is not None else []) if s.track != un.TRACK]
+                    lab = motion_labels._edited(lab, keep + un.segments(found["units"]))
+            else:
+                removed = [tuple(r) for r in args.remove or ()]
+                splits = [t for s in args.split or () for t in s]
+                parts = hx.parts_from(human.num_frames, fps, args.range, removed, splits)
+                names = hx.numbered(stem, len(parts))
+            mine = hx.planned_files(human, out_dir, names, lab is not None and not args.no_labels, not args.no_props)
+            clash = [p for p in mine if os.path.normcase(p) in planned]
+            if clash:
+                raise ValueError(f"앞의 파일({planned[os.path.normcase(clash[0])]})과 같은 이름을 씁니다: "
+                                 f"{os.path.basename(clash[0])} (--name으로 다른 이름을)")
+            res = hx.save_human(human, out_dir, names, parts, labels=None if args.no_labels else lab,
+                                props=not args.no_props, removed=[tuple(r) for r in args.remove or ()],
+                                splits=[t for s in args.split or () for t in s],
+                                info={"motion_file": os.path.abspath(f)} if also else None, progress=_log)
+            for p in mine:
+                planned[os.path.normcase(p)] = os.path.basename(f)
+            row.update(res)
+        except Exception as e:
+            row["error"] = _err(e)
+        rows.append(row)
+    failed = sum(bool(r.get("error")) for r in rows)
+    pieces = [p for r in rows for p in r.get("pieces") or ()]
+    return _Exit({"out": out_dir, "motions": rows, "pieces": len(pieces),
+                  "seconds": round(sum(p["duration_s"] for p in pieces), 3)},
+                 1 if rows and failed == len(rows) else 2 if failed else 0)
+
+
+def find_units(args) -> dict:
+    """최소 단위 찾기 without a window (retlens.units): each human motion's units (a carry each, where they meet,
+    their objects and hands), nothing written; cut --units writes them. Exit code 1 when no motion could be read,
+    2 when some could not."""
+    from retlens import units as un
+    from retlens.compare import find_take, load_skeleton
+
+    rows = []
+    for f in args.files:
+        _log(f"units {f}")
+        row = {"file": os.path.abspath(f)}
+        try:
+            src = f
+            if f.lower().endswith(".c3d"):
+                src = find_take(f)
+                if src is None:
+                    raise ValueError("C3D에는 마커만 있습니다. 같은 촬영의 BVH·FBX·AMASS가 같은 폴더에 있어야 합니다")
+                row["solved_motion"] = src
+            human = load_skeleton(src, smpl_model_dir=_smpl())
+            row["duration_s"] = round(human.duration, 4)
+            row.update(un.find_units(human, human.duration, tuple(args.range) if args.range else None))
+        except Exception as e:
+            row["error"] = _err(e)
+        rows.append(row)
+    failed = sum(bool(r.get("error")) for r in rows)
+    return _Exit({"track": un.TRACK, "motions": rows}, 1 if rows and failed == len(rows) else 2 if failed else 0)
+
+
 class _Exit(dict):
     """A command's JSON with its own exit code (autolabel: some or all motions failed)."""
 
@@ -593,6 +739,14 @@ def _label_csv_names(files: list[str], out: str) -> dict[str, str]:
                 raise ValueError(f"--out이 모션 폴더라 모션의 라벨 파일을 덮어쓰게 됩니다: {path} (모션이 없는 폴더를 고르세요)")
             names[f] = path
     return names
+
+
+def _floats(text: str) -> list[float]:
+    """--split's value: one time or a comma list of them (seconds)."""
+    try:
+        return [float(t) for t in text.split(",") if t.strip()]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"초 숫자나 쉼표로 나눈 숫자여야 합니다: {text}") from None
 
 
 def _smooth_hz(text: str) -> float:
@@ -691,6 +845,31 @@ def parser() -> argparse.ArgumentParser:
                    help="folder for <stem>.labels.csv of each motion (same names: their folders below it; "
                         "a motion that fails: an earlier run's CSV there is removed)")
     p.add_argument("--summary", action="store_true", help="counts and tracks only, not every segment")
+    p = sub.add_parser("cut", help="사람 모션 저장: cut human motion files and write the pieces in their own format "
+                                   "(BVH, FBX + prop files, AMASS npz) with labels and a json each (no retargeting)")
+    p.add_argument("files", nargs="+", help="human motion files (a C3D: its solved BVH / FBX / AMASS)")
+    p.add_argument("--out", required=True, help="folder for the pieces")
+    p.add_argument("--range", nargs=2, type=float, default=None, metavar=("START", "END"),
+                   help="keep only this time range (seconds)")
+    p.add_argument("--remove", nargs=2, type=float, action="append", default=None, metavar=("START", "END"),
+                   help="take this time out (repeatable; a cut in the middle leaves two pieces)")
+    p.add_argument("--split", type=_floats, action="append", default=None, metavar="T[,T]",
+                   help="cut the motion into pieces at these times (seconds; repeatable or comma list)")
+    p.add_argument("--by-track", default=None, metavar="TRACK",
+                   help="one piece per segment of this label track, named by its label (time outside them left out)")
+    p.add_argument("--labels", default=None, help="label file to use (default: the one RetLens finds next to the motion)")
+    p.add_argument("--name", default=None, help="one file: the pieces' name (default: the file's; with --by-track a "
+                                                "prefix of the labels)")
+    p.add_argument("--units", action="store_true",
+                   help="one piece per 최소 단위 (a carry each: from reaching for an object to letting go of it), "
+                        "named <name>_01...; the units go in the 최소단위 label track")
+    p.add_argument("--no-labels", action="store_true", help="without labels")
+    p.add_argument("--no-props", action="store_true", help="FBX: without the take's prop files")
+    p = sub.add_parser("units", help="최소 단위 찾기: where each human motion splits into carries (one object picked up "
+                                     "and put down each), with their objects and hands; nothing written")
+    p.add_argument("files", nargs="+", help="human motion files captured with their objects (a C3D: its solved file)")
+    p.add_argument("--range", nargs=2, type=float, default=None, metavar=("START", "END"),
+                   help="only this time range (seconds), e.g. the part kept after trimming the idle ends")
     p = sub.add_parser("batch", help="데이터셋 일괄 처리: retarget and measure every motion of folders, a row each (cached)")
     p.add_argument("inputs", nargs="+", help="motion files or folders (searched below)")
     _retarget_options(p)
@@ -720,7 +899,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--min-piece", type=float, default=1.0, metavar="S", help="--cut drops pieces shorter (default 1)")
     p.add_argument("--range", nargs=2, type=float, default=None, metavar=("START", "END"),
                    help="one motion: export only this time range (seconds)")
-    p.add_argument("--formats", default="npz", help="npz (default), csv (x y z qx qy qz qw + joints), pkl (GMR); comma")
+    p.add_argument("--formats", default="npz", help="npz (default), csv (x y z qx qy qz qw + joints), pkl (GMR); comma. "
+                                                    "physics beside one of them: each clip's MuJoCo harness result as "
+                                                    "<name>_sim.npz + _sim.json (50 Hz signals)")
     p.add_argument("--no-labels", action="store_true", help="without the motions' labels")
     p = sub.add_parser("summary", help="데이터셋 요약: length, label time and objects of motions (no retargeting)")
     p.add_argument("inputs", nargs="+", help="motion files or folders (searched below)")
@@ -742,6 +923,10 @@ def parser() -> argparse.ArgumentParser:
                             + ("" if name == "physics" else " (with --physics)"))
         if name == "physics":
             p.add_argument("--assist", type=float, default=1.0, help="isaac: pelvis harness scale (0 = none)")
+            p.add_argument("--out", default=None, metavar="DIR",
+                           help="MuJoCo: also save the result as <name>_sim.npz + _sim.json in DIR (the simulated pose, "
+                                "50 Hz joint velocity / torque, IMU, foot forces, harness, realistic)")
+            p.add_argument("--name", default=None, help="with --out: the file name (default: the motion's)")
         else:
             p.add_argument("--out", default=None, help="the .mp4 to write (default: the video folder; a .gif beside "
                                                        "it when there is no ffmpeg)")

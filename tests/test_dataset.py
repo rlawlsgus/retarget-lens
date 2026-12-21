@@ -235,6 +235,40 @@ def test_exporter_writes_what_passes_and_says_why_not(capture, tmp_path):
                          runner=runner).run(inputs)
 
 
+@needs_samples
+def test_exporter_writes_physics_values_and_cuts_the_unreal_time(capture, tmp_path, monkeypatch):
+    """physics beside a robot format: each clip's part of its MuJoCo harness run as <name>_sim.npz + .json, listed
+    in the manifest (and cleaned with it); the cut kind unreal takes out the time a real robot could not do."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from test_sim_export import _result
+
+    dur = load_robot_npz(str(capture / "s02" / "robot.npz")).duration
+    sim = _result(tmp_path / "policy" / "robot_sim.npz", seconds=dur + 0.02, bad=[(1.0, 1.6)])
+    monkeypatch.setattr(batch.Batch, "_physics_problem", lambda self: None)
+    monkeypatch.setattr(batch.Batch, "_physics_raw", lambda self, robot: {
+        "falls": 0, "torque_saturated_ratio": 0.0, "consistent": True, "issues": [],
+        "harness_force_per_body_weight": {"mean": 0.1}, "_unreal": [(1.0, 1.6)], "_realistic_pct": 80.0})
+    monkeypatch.setattr(batch.Batch, "sim_file", lambda self, robot: sim)
+    runner = batch.Batch(batch.BatchOptions(physics=True), cache_dir=str(tmp_path / "batch"))
+    cut = dataset.CutOptions(qc=False, kinds=("unreal",), falls=False, pad_s=0.0, min_piece_s=0.3)
+    out = tmp_path / "dataset"
+    m = dataset.Exporter(batch.BatchOptions(physics=True), dataset.ExportOptions(
+        qc="FAIL", cut=cut, formats=("npz", "physics")), str(out), runner=runner).run([str(capture / "s02" / "robot.npz")])
+    clips = m["clips"]
+    assert [(c["start_s"], c["end_s"]) for c in clips] == [(0.0, 1.0), (1.6, round(dur, 4))]
+    assert m["totals"]["cut_by_kind"].get("unreal") == 0.6 and "physics" in m["format_notes"]
+    first = clips[0]
+    assert first["files"] == ["robot_0.00-1.00s.npz", "robot_0.00-1.00s_sim.npz"]
+    assert first["physics"]["info"] == "robot_0.00-1.00s_sim.json" and first["physics"]["realistic_pct"] == 100.0
+    with open(out / "robot_0.00-1.00s_sim.json", encoding="utf-8") as f:
+        assert json.load(f)["motion_start_s"] == 0.0
+    again = dataset.Exporter(batch.BatchOptions(physics=True), dataset.ExportOptions(qc="FAIL"), str(out),
+                             runner=runner).run([str(capture / "s02" / "robot.npz")])
+    assert again["previous_files_removed"] >= 4 and not (out / "robot_0.00-1.00s_sim.json").exists()
+    with pytest.raises(ValueError, match="physics"):  # physics goes beside a robot format
+        dataset.Exporter(batch.BatchOptions(), dataset.ExportOptions(formats=("physics",)), str(out))
+
+
 CMU_143_11 = os.path.join(ROOT, "data", "raw", "cmu_bvh", "143_11.bvh")
 
 

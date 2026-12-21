@@ -82,7 +82,8 @@ METRIC_ROWS = [  # (label, metrics key, format); key None: a section's title row
     ("발 최저점 (cm)", "sole_min_cm", "{:.1f}"), ("스윙 발 바닥 근접 (%)", "swing_low_pct", "{:.1f}"),
     ("CoM 지지 밖 (%)", "com_out_pct", "{:.1f}"), ("ZMP 지지 밖 (%)", "zmp_out_pct", "{:.1f}"),
     ("정적 불균형 (%)", "static_unbalanced_pct", "{:.1f}"), ("QC", "qc", "{}"),
-    ("물리: 보조 힘 (체중 %)", "phys_harness_pct", "{:.1f}"), ("물리: 넘어짐", "phys_falls", "{}"),
+    ("물리: 보조 힘 (체중 %)", "phys_harness_pct", "{:.1f}"), ("물리: 현실과 가까움 (%)", "phys_realistic_pct", "{:.0f}"),
+    ("물리: 넘어짐", "phys_falls", "{}"),
     ("물리: 넘어짐 원인", "phys_fall_causes", "{}"), ("물리: 몸 위치 오차 (cm)", "phys_body_error_cm", "{:.1f}"),
     ("물리: 토크 한계 초과 (%)", "phys_saturated_pct", "{:.1f}"), ("물리 판정", "phys_ok", "{}"),
 ]
@@ -159,6 +160,9 @@ METRIC_HELP = [
     ("부가: 물리 (시뮬레이션 결과에만, 동작 종류에 따라 다름)", [
         ("물리: 보조 힘 (체중 %)", "골반을 받쳐 준 보조 힘의 평균, 체중 대비(보조 힘 모드: MuJoCo, Isaac). MuJoCo 균형 제어 "
                                 "없음·GMT는 보조 힘이 없어 0입니다."),
+        ("물리: 현실과 가까움 (%)", "MuJoCo 결과만: 실제 로봇도 잴 수 있었던 순간의 비율(클립 안). 보조 힘이 체중의 20%를 넘거나(회전 "
+                                 "힘은 로봇을 넘어뜨리는 힘의 20%), 넘어지기 1초 전부터 0.25초 뒤까지는 뺍니다. 빠진 곳은 타임라인에 "
+                                 "'현실과 다름'으로 칠해집니다. 기준은 configs/physics.yaml의 report.assist_flag_ratio."),
         ("물리: 넘어짐", "시뮬레이션에서 넘어진 횟수(클립 안). 넘어지면 그 시각의 원본 자세로 다시 시작해 셉니다."),
         ("물리: 넘어짐 원인", "넘어짐(클립 안)마다 직전 0.75초에서 먼저 시작된 조건(1차 원인)의 횟수: 발끝 걸림, 발 "
                           "미끄러짐, 자기충돌 근접, 토크 포화, 지지면 이탈, 보조 힘 급증. 많은 순(Isaac은 앞 20회만)."),
@@ -1341,6 +1345,79 @@ class MotionScene:
         self._labels_changed(item)
         return True
 
+    def split_by_track(self, item: Item, track: str, what: str | None = None) -> bool:
+        """라벨 구간마다 나누기: cut and split the motion so that 다른 이름으로 저장 writes one file per segment of the label
+        track: the time outside its segments cut (joined with the cuts already there, which stay), a split point where
+        one segment meets the next (the split points there before are replaced). One undo step; False when the track
+        has no segment, nothing changed or the motion is gone."""
+        from ..human_export import track_parts
+
+        fps, dur = item.robot.fps, item.robot.duration
+        segs = track_parts(item.labels, track, fps, dur)
+        if not segs:
+            return False
+        gaps, splits, end = [], [], None
+        for a, b, _label in segs:
+            if end is None:
+                if a > 0.5 / fps:
+                    gaps.append((0.0, a))
+            elif a > end + 0.5 / fps:
+                gaps.append((end, a))
+            else:  # this segment starts where the last ended
+                splits.append(a)
+            end = b if end is None else max(end, b)
+        if dur - end > 0.5 / fps:
+            gaps.append((end, round(dur, 6)))
+        with self.lock:
+            if item not in self.items:
+                return False
+            merged: list[list[float]] = []
+            for s, e in sorted([*self.cut_spans(item), *gaps]):
+                if merged and s <= merged[-1][1] + 1e-6:
+                    merged[-1][1] = max(merged[-1][1], e)
+                else:
+                    merged.append([s, e])
+            new = (tuple((round(s, 6), round(e, 6)) for s, e in merged), tuple(sorted({round(t, 6) for t in splits})))
+            if new == self._trim(item):
+                return False
+            self._push_undo(item, item.labels, None, None, what or f"라벨 구간마다 나누기: {track or '(트랙 없음)'}")
+            self._set_trim(item, new)
+        self._labels_changed(item)
+        return True
+
+    def apply_units(self, item: Item, segs, track: str, what: str = "최소 단위로 나누기") -> bool:
+        """최소 단위로 나누기 (retlens.units): the units as the segments of their label track (its old segments
+        replaced, the other tracks kept) and the motion split at their edges (split_by_track), one undo step; False
+        when there is no unit, nothing changed or the motion is gone."""
+        from .. import motion_labels
+
+        segs = list(segs)
+        if not segs:
+            return False
+        with self.lock:
+            if item not in self.items:
+                return False
+            old_labels, old_trim = item.labels, self._trim(item)
+            keep = [s for s in (old_labels.segments if old_labels is not None else []) if s.track != track]
+            item.labels = motion_labels._edited(old_labels, keep + segs)
+            undo = self.label_history.setdefault(item, {"undo": [], "redo": []})
+            n = len(undo["undo"])
+        if not self.split_by_track(item, track, what):  # the same edges as before: the labels alone are one step
+            with self.lock:
+                self._set_trim(item, old_trim)
+                if [(s.label, s.start, s.end, s.note) for s in segs] == [
+                        (s.label, s.start, s.end, s.note) for s in motion_labels.lane(old_labels, track)]:
+                    item.labels = old_labels
+                    return False
+                self._push_undo(item, old_labels, None, None, what)
+            self._labels_changed(item)
+            return True
+        with self.lock:  # the undo step split_by_track pushed brings back the labels from before too
+            if len(undo["undo"]) == n + 1:
+                old, before, after, w, _trim = undo["undo"][-1]
+                undo["undo"][-1] = (old_labels, before, after, w, old_trim)
+        return True
+
     def unsplit(self, item: Item, t: float | None = None, what: str = "파일 나누기 빼기") -> bool:
         """Take out the split point nearest t (None: all of them), one undo step; False when there is none."""
         with self.lock:
@@ -1368,6 +1445,35 @@ class MotionScene:
             old = self.cut_spans(item)
             merged: list[list[float]] = []
             for s, e in sorted([*old, (a, b)]):
+                if merged and s <= merged[-1][1] + 1e-6:
+                    merged[-1][1] = max(merged[-1][1], e)
+                else:
+                    merged.append([s, e])
+            new = tuple((round(s, 6), round(e, 6)) for s, e in merged)
+            if new == old:
+                return False
+            self._push_undo(item, item.labels, None, None, what)
+            self._set_cuts(item, new)
+        self._labels_changed(item)
+        return True
+
+    def cut_times(self, item: Item, spans, what: str) -> bool:
+        """Take several spans [(start_s, end_s)] of the motion's time out at once (one undo step), each widened to the
+        frames it touches (a span of 50 Hz physics ticks covers the robot frames under it); False when nothing
+        changed or the motion is gone."""
+        fps, dur = item.robot.fps, item.robot.duration
+        add = []
+        for s, e in spans:
+            a = min(max(0.0, np.floor(float(s) * fps + 1e-6) / fps), dur)
+            b = min(max(0.0, np.ceil(float(e) * fps - 1e-6) / fps), dur)
+            if b - a >= 0.5 / fps:
+                add.append((float(a), float(b)))
+        with self.lock:
+            if item not in self.items or not add:
+                return False
+            old = self.cut_spans(item)
+            merged: list[list[float]] = []
+            for s, e in sorted([*old, *add]):
                 if merged and s <= merged[-1][1] + 1e-6:
                     merged[-1][1] = max(merged[-1][1], e)
                 else:

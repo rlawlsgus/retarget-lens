@@ -98,6 +98,44 @@ def problem(controller: str, gmt_root: str | None = None, robot: str | None = No
     return ""
 
 
+def result_key(motion: RobotMotion, controller: str, robot: str | None = None,
+               physics_config: str = PHYSICS_CONFIG, hold_s: float = HOLD_S, gmt_root: str | None = None) -> str:
+    """Content hash of what a run depends on: the motion's arrays, the controller, the physics config's text, the
+    GMT files (the G1) or the robot model's content, the hold, CACHE_VERSION and policy_replay.RESULT_VERSION. The
+    window's runs (PolicyRunner) and 데이터셋 일괄 처리's (retlens.batch) share them by it."""
+    robot = None if _is_g1(robot) else robot
+    files = pr.gmt_paths(gmt_root)
+    try:
+        with open(physics_config, encoding="utf-8") as f:
+            config = f.read()
+    except OSError:
+        config = ""
+    h = hashlib.sha1()
+    if robot is not None:  # the robot's own model, by its content
+        from .robot_profile import load
+
+        ids = ["robot", load(robot).digest]
+    else:
+        ids = [_file_id(files["model"]) if os.path.isfile(files["model"]) else None,
+               _file_id(files["policy"]) if controller == "gmt" and os.path.isfile(files["policy"]) else None]
+    h.update(json.dumps([CACHE_VERSION, pr.RESULT_VERSION, controller, list(motion.joint_names), float(motion.fps),
+                         float(hold_s), ids]).encode())
+    for a in (motion.root_pos, motion.root_quat, motion.dof_pos):
+        h.update(np.ascontiguousarray(a, dtype=np.float32).tobytes())
+    h.update(config.encode())
+    return h.hexdigest()[:12]
+
+
+def result_path(cache_dir: str, motion: RobotMotion, controller: str, key: str) -> str:
+    """Where the run of result_key key is kept (+ the .json beside it)."""
+    return os.path.join(cache_dir, f"{_safe(motion.name)}_{key}_{controller}_sim.npz")
+
+
+def complete(npz: str) -> bool:
+    """A finished result there (its json written after the npz, its fall diagnosis not failed)."""
+    return _complete(npz)
+
+
 @dataclass
 class PolicyJob:
     key: str
@@ -152,31 +190,24 @@ class PolicyRunner:
         return pr.gmt_paths(self.gmt_root)
 
     def key(self, motion: RobotMotion, controller: str) -> str:
-        """Content hash of what a run depends on."""
-        files = self.files()
-        try:
-            with open(self.physics_config, encoding="utf-8") as f:
-                config = f.read()
-        except OSError:
-            config = ""
-        h = hashlib.sha1()
-        if self.robot is not None:  # the robot's own model, by its content
-            from .robot_profile import load
-
-            ids = ["robot", load(self.robot).digest]
-        else:
-            ids = [_file_id(files["model"]) if os.path.isfile(files["model"]) else None,
-                   _file_id(files["policy"]) if controller == "gmt" and os.path.isfile(files["policy"]) else None]
-        h.update(json.dumps([CACHE_VERSION, pr.RESULT_VERSION, controller, list(motion.joint_names), float(motion.fps),
-                             self.hold_s, ids]).encode())
-        for a in (motion.root_pos, motion.root_quat, motion.dof_pos):
-            h.update(np.ascontiguousarray(a, dtype=np.float32).tobytes())
-        h.update(config.encode())
-        return h.hexdigest()[:12]
+        """Content hash of what a run depends on (result_key)."""
+        return result_key(motion, controller, self.robot, self.physics_config, self.hold_s, self.gmt_root)
 
     def out_path(self, motion: RobotMotion, controller: str, key: str | None = None) -> str:
-        key = key or self.key(motion, controller)
-        return os.path.join(self.cache_dir, f"{_safe(motion.name)}_{key}_{controller}_sim.npz")
+        return result_path(self.cache_dir, motion, controller, key or self.key(motion, controller))
+
+    def result(self, motion: RobotMotion, controller: str, info: dict | None = None,
+               timeout: float | None = None) -> str:
+        """The simulated motion file of this run, waiting for it (any thread but the worker): at once when cached,
+        else queued behind the others. Raises RuntimeError with why when it cannot run, fails, is cancelled or
+        takes longer than timeout seconds."""
+        done = threading.Event()
+        job = self.request(motion, controller, info, on_done=lambda _j: done.set())
+        if not done.wait(timeout):
+            raise RuntimeError(f"MuJoCo 계산이 {timeout:g}초 안에 끝나지 않았습니다")
+        if job.state != "done" or not job.result:
+            raise RuntimeError(f"MuJoCo 계산 {job.stage}: {job.message}" if job.message else f"MuJoCo 계산 {job.stage}")
+        return job.result
 
     def cached(self, motion: RobotMotion, controller: str) -> str | None:
         """Path of the simulated motion if this run was done before."""

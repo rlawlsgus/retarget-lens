@@ -23,7 +23,10 @@ KIND_TIPS = {
     "self_collision": "로봇 몸끼리 3 cm 넘게 파고든 구간. 짧게 스치는 것도 잘라 조각이 짧아지기 쉬워, 자기 관통 보정을 "
                       "먼저 권합니다",
     "marker_gap": "C3D에서 마커가 빠진 구간",
+    "unreal": "물리 결과에서 실제 로봇은 이렇게 못 움직이는 구간: 보조 힘이 체중의 20%를 넘거나 넘어진 앞뒤. 물리를 켰을 때 "
+              "씁니다",
 }
+PHYS_KINDS = ("unreal",)  # cut kinds that need a physics result (as falls do)
 QC_CHOICES = (("PASS만", "PASS"), ("PASS·WARN", "WARN"), ("모두 (FAIL도)", "FAIL"))
 
 
@@ -70,8 +73,21 @@ class FolderRow(QWidget):
         return self.edit.text().strip()
 
 
+HUMAN_FORMAT = "human"  # FormatRow's 사람 모션 box: the person's own file cut the same way (retlens.human_export)
+HUMAN_TIP = ("촬영한 사람 모션을 원본 형식 그대로 잘라 저장합니다: BVH는 BVH, FBX는 FBX(Blender로 씀, 같은 촬영의 소품 FBX도 "
+             "<이름>_Prop.fbx로 함께 자르고 모양 파일 props.yaml도 복사), AMASS는 npz. 로봇 형식과 함께 고르면 같은 이름으로 "
+             "나란히 쓰고 <이름>.json 하나에 둘 다 적습니다")
+PHYS_FORMAT = "physics"  # FormatRow's 물리 값 box: the MuJoCo result cut the same way (retlens.sim_export)
+PHYS_TIP = ("물리 모드의 균형 제어(MuJoCo)로 시뮬레이션한 결과를 같은 구간으로 잘라 <이름>_sim.npz로 저장합니다: 시뮬레이션된 "
+            "자세와, 1초에 50번 잰 관절 속도·토크, 골반 IMU, 발마다 바닥 반력, 보조 힘(체중 대비)과 실제 로봇도 잴 수 있었던 "
+            "순간인지(realistic). 결과가 없으면 계산합니다(클립당 몇 초). 항목 설명은 <이름>_sim.json에 있습니다")
+
+
 class FormatRow(QWidget):
-    def __init__(self, store, parent=None):
+    """Format check boxes: the robot formats (dataset.FORMATS), with human 사람 모션 (HUMAN_FORMAT), with physics
+    물리 값 (PHYS_FORMAT)."""
+
+    def __init__(self, store, parent=None, human: bool = False, physics: bool = False):
         super().__init__(parent)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -82,6 +98,18 @@ class FormatRow(QWidget):
             b.setChecked(_get(store, f"format_{fmt}", fmt == "npz"))
             lay.addWidget(b)
             self.boxes[fmt] = b
+        if human:
+            b = QCheckBox("사람 모션 (원본 형식)")
+            b.setToolTip(HUMAN_TIP)
+            b.setChecked(_get(store, f"format_{HUMAN_FORMAT}", False))
+            lay.addWidget(b)
+            self.boxes[HUMAN_FORMAT] = b
+        if physics:
+            b = QCheckBox("물리 값 (_sim.npz)")
+            b.setToolTip(PHYS_TIP)
+            b.setChecked(_get(store, f"format_{PHYS_FORMAT}", False))
+            lay.addWidget(b)
+            self.boxes[PHYS_FORMAT] = b
         lay.addStretch(1)
 
     def value(self) -> tuple[str, ...]:
@@ -108,8 +136,9 @@ class CutBox(QGroupBox):
         self.kinds = {}
         for i, (k, (name, _c)) in enumerate(KINDS.items()):
             b = QCheckBox(name)
-            b.setToolTip(KIND_TIPS.get(k, ""))
-            b.setChecked(_get(store, f"cut_{k}", k in d.kinds))
+            b.setToolTip(KIND_TIPS.get(k, "") if k not in PHYS_KINDS or falls_ok else falls_note)
+            b.setChecked(_get(store, f"cut_{k}", k in d.kinds) and (k not in PHYS_KINDS or falls_ok))
+            b.setEnabled(k not in PHYS_KINDS or falls_ok)  # no physics result: nothing to cut
             grid.addWidget(b, 1 + i // 2, i % 2)
             self.kinds[k] = b
         row = 1 + (len(KINDS) + 1) // 2
@@ -142,7 +171,8 @@ class CutBox(QGroupBox):
     def value(self) -> dataset.CutOptions | None:
         if not self.isChecked():
             return None
-        return dataset.CutOptions(qc=self.qc.isChecked(), kinds=tuple(k for k, b in self.kinds.items() if b.isChecked()),
+        return dataset.CutOptions(qc=self.qc.isChecked(),
+                                  kinds=tuple(k for k, b in self.kinds.items() if b.isChecked() and b.isEnabled()),
                                   falls=self.falls.isChecked() and self.falls.isEnabled(), pad_s=self.pad.value(),
                                   min_piece_s=self.min_piece.value())
 
@@ -150,7 +180,8 @@ class CutBox(QGroupBox):
         _put(store, "cut", self.isChecked())
         _put(store, "cut_qc", self.qc.isChecked())
         for k, b in self.kinds.items():
-            _put(store, f"cut_{k}", b.isChecked())
+            if b.isEnabled():  # a physics kind's choice stays for when there is physics
+                _put(store, f"cut_{k}", b.isChecked())
         if self.falls.isEnabled():  # the choice stays for when there are falls to cut
             _put(store, "cut_falls", self.falls.isChecked())
         _put(store, "cut_pad", self.pad.value())
@@ -204,7 +235,7 @@ class DatasetExportDialog(QDialog):
         self.cut = CutBox(store, physics, note, self)
         lay.addWidget(self.cut)
         form2 = QFormLayout()
-        self.formats = FormatRow(store, self)
+        self.formats = FormatRow(store, self, physics=True)
         form2.addRow("형식", self.formats)
         self.labels = QCheckBox("라벨 함께 (<이름>.labels.csv)")
         self.labels.setChecked(_get(store, "labels", True))
@@ -216,8 +247,9 @@ class DatasetExportDialog(QDialog):
         if not self.folder.path():
             QMessageBox.warning(self, "데이터셋 내보내기", "내보낼 폴더를 고르세요.")
             return
-        if not self.formats.value():
-            QMessageBox.warning(self, "데이터셋 내보내기", "형식을 하나 이상 고르세요.")
+        if not [f for f in self.formats.value() if f in dataset.FORMATS]:
+            QMessageBox.warning(self, "데이터셋 내보내기", "로봇 모션 형식(npz, csv, pkl)을 하나 이상 고르세요. 물리 값은 "
+                                "그 옆에 함께 씁니다.")
             return
         for key, v in (("folder", self.folder.path()), ("qc", self.qc.currentData()),
                        ("min_score", float(self.min_score.value())), ("no_falls", self.no_falls.isChecked()),
@@ -330,15 +362,19 @@ def bad_name(n: str) -> bool:
 
 
 def save_as_files(out: str, names, formats, labels: bool) -> list[str]:
-    """The files 다른 이름으로 저장 writes into out (dataset.export_motion with names): <name>.<format>, .json (and
-    .labels.csv) per part."""
-    exts = [f".{f}" for f in formats] + [".json"] + ([".labels.csv"] if labels else [])
+    """The robot files 다른 이름으로 저장 writes into out (dataset.export_motion with names): <name>.<format>, .json
+    (and .labels.csv) per part (사람 모션's own: retlens.human_export.planned_files; 물리 값's:
+    retlens.sim_export.planned_files). Nothing when neither robot formats nor 사람 모션 are asked for."""
+    robot = [f for f in formats if f not in (HUMAN_FORMAT, PHYS_FORMAT)]
+    if not robot and HUMAN_FORMAT not in formats:
+        return []
+    exts = [f".{f}" for f in robot] + [".json"] + ([".labels.csv"] if labels else [])
     return [os.path.join(out, b + e) for b in names for e in exts]
 
 
 def _strip_ext(n: str) -> str:
     n = n.strip()
-    for ext in (".npz", ".csv", ".pkl", ".json"):
+    for ext in (".npz", ".csv", ".pkl", ".json", ".bvh", ".fbx"):
         if n.lower().endswith(ext):
             n = n[: -len(ext)]
     return n.strip()
@@ -349,10 +385,11 @@ class SaveMotionAsDialog(QDialog):
     per part when cuts in the middle or 파일 나누기 points leave several (each part's name can be changed)."""
 
     def __init__(self, parent, store, label: str, duration: float, parts, cuts, start_folder: str, name: str,
-                 splits=()):
+                 splits=(), hints=None):
         super().__init__(parent)
         self.store = store
         self.parts = list(parts)
+        self.hints = list(hints) if hints and len(hints) == len(self.parts) else None  # names from label segments
         self.setWindowTitle(f"다른 이름으로 저장 - {label}")
         lay = QVBoxLayout(self)
         form = QFormLayout()
@@ -362,7 +399,7 @@ class SaveMotionAsDialog(QDialog):
         self.edit.setToolTip("확장자 없이 씁니다. 형식마다 <이름>.npz 등과 <이름>.json(어디서 잘랐는지), 라벨을 함께 쓰면 "
                              "<이름>.labels.csv를 씁니다. 여러 파일이면 <이름>_01, <이름>_02, ...")
         form.addRow("이름", self.edit)
-        self.formats = FormatRow(store, self)
+        self.formats = FormatRow(store, self, human=True, physics=True)
         form.addRow("형식", self.formats)
         self.labels = QCheckBox("라벨 함께 (창에서 고친 라벨 그대로, 파일마다 그 파일의 시작이 0초)")
         self.labels.setChecked(_get(store, "labels", True))
@@ -409,9 +446,11 @@ class SaveMotionAsDialog(QDialog):
         lay.addWidget(_buttons(self, "저장"))
 
     def _fill_names(self) -> None:
-        """The names not changed by hand follow the 이름 box (<이름>_01, ...)."""
+        """The names not changed by hand follow the 이름 box (<이름>_01, ...); when the parts are the segments of a
+        label track, their labels (hints)."""
         self._filling = True
-        for r, n in enumerate(part_names(self.name(), len(self.parts))):
+        auto = list(self.hints) if self.hints else part_names(self.name(), len(self.parts))
+        for r, n in enumerate(auto):
             if self._auto[r]:
                 self.table.item(r, 3).setText(n)
         self._filling = False
@@ -468,7 +507,7 @@ class SaveAllAsDialog(QDialog):
         form = QFormLayout()
         self.folder = FolderRow(_get(store, "save_as_folder", start_folder), "저장할 폴더", self)
         form.addRow("저장할 폴더", self.folder)
-        self.formats = FormatRow(store, self)
+        self.formats = FormatRow(store, self, human=True, physics=True)
         form.addRow("형식", self.formats)
         self.labels = QCheckBox("라벨 함께 (창에서 고친 라벨 그대로, 파일마다 그 파일의 시작이 0초)")
         self.labels.setChecked(_get(store, "labels", True))

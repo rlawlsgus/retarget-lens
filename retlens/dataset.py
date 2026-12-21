@@ -25,7 +25,9 @@ why. A folder exported before is cleaned of the files its manifest lists first (
 
 Formats (FORMATS): npz (RetLens's robot motion, RobotMotion.save_npz), csv (x y z qx qy qz qw then the joints in
 the robot's order, no header: the Unitree / LAFAN1 retarget layout, at 30 fps as such files are read) and pkl (GMR's,
-root_rot xyzw).
+root_rot xyzw). Beside one of them, physics (SIM_FORMAT) writes each clip's part of its MuJoCo harness run as
+<name>_sim.npz + _sim.json (retlens.sim_export: the simulated pose, the 50 Hz signals, where it is not realistic);
+the cut kind "unreal" (with physics on) takes out that not realistic time.
 
 An export never reads or writes over its sources: <out> may not be a motion's own folder, and the files an earlier
 export into <out> wrote (or, with <out> below an input folder, anything in <out>) are not read as motions.
@@ -50,6 +52,9 @@ EXPORT_VERSION = 2  # the manifest's layout (any version's files are removed by 
 MANIFEST, MANIFEST_CSV = "manifest.json", "manifest.csv"
 CSV_FPS = 30.0  # robot csv files are read at 30 fps (the Unitree / LAFAN1 convention; the csv has no fps)
 FORMATS = {"npz": "RetLens npz", "csv": "csv (x y z qx qy qz qw + 관절각, 머리글 없음, 30 fps)", "pkl": "GMR pkl"}
+# 데이터셋 내보내기 only, beside a robot format: each clip's MuJoCo harness result cut the same way (retlens.sim_export)
+SIM_FORMAT = {"physics": "물리 값 <이름>_sim.npz: MuJoCo 보조 힘 시뮬레이션의 자세와 50 Hz 관절 속도·토크, IMU, 발 반력, "
+                         "보조 힘, realistic (+ _sim.json)"}
 # retlens.problems kinds cut by default: a foot under the floor and C3D marker gaps. Not self-collision: brief hand-
 # to-hip touches would cut a walk into pieces too short to keep (자기 관통 보정 fixes those instead); not slip, swing
 # foot or a joint resting at its limit, which a usable motion has here and there.
@@ -374,6 +379,7 @@ def previous_files(out: str) -> list[str]:
     listed = [os.path.join(root, MANIFEST), os.path.join(root, MANIFEST_CSV)]
     for c in old.get("clips") or []:
         listed += [os.path.join(root, p) for p in (c.get("files") or []) + [c.get("labels"), c.get("info")] if p]
+        listed += [os.path.join(root, p) for p in [(c.get("physics") or {}).get("info")] if p]
     real: dict = {}
     return [p for p in map(os.path.normpath, listed) if _inside(p, root, real)]
 
@@ -498,9 +504,10 @@ class Exporter:
         self.out = os.path.abspath(out)
         self.batch = runner or Batch(batch_opts, log=log)
         self.log = log or (lambda *_: None)
-        bad = [f for f in self.opts.formats if f not in FORMATS]
-        if bad or not self.opts.formats:
-            raise ValueError(f"형식은 {', '.join(FORMATS)} 중에서 고릅니다: {', '.join(bad) or '없음'}")
+        bad = [f for f in self.opts.formats if f not in FORMATS and f not in SIM_FORMAT]
+        if bad or not [f for f in self.opts.formats if f in FORMATS]:
+            raise ValueError(f"형식은 {', '.join(FORMATS)} 중에서 하나 이상 고릅니다(physics는 그 옆에 더함): "
+                             f"{', '.join(bad or self.opts.formats) or '없음'}")
         if self.opts.qc not in QC_RANK:
             raise ValueError(f"QC 기준은 PASS, WARN, FAIL 중 하나입니다: {self.opts.qc}")
 
@@ -650,17 +657,35 @@ class Exporter:
                 "source_qc": row.get("qc"), "retarget_score": row.get("retarget_score"), **said,
                 **({"qc": whole["qc"]} if whole else {})}
         fk, limits = self.batch._tools()
+        problems = dict(row.get("problem_spans") or {})
+        if row.get("phys_unreal_spans"):  # the MuJoCo harness check's: where a real robot could not do it
+            problems["unreal"] = [tuple(s) for s in row["phys_unreal_spans"]]
+        robot_formats = tuple(f for f in o.formats if f in FORMATS)
         res = export_motion(item.robot, folder, stem, labels=lab if o.labels else None, cut=o.cut,
-                            qc_bad=row.get("qc_bad_spans") or [], problems=row.get("problem_spans") or {},
-                            falls=row.get("phys_fall_times_s") or [], range_s=o.range_s, formats=o.formats, info=info,
-                            limits=limits, qc=o.qc if per_piece else "FAIL", source=path,
+                            qc_bad=row.get("qc_bad_spans") or [], problems=problems,
+                            falls=row.get("phys_fall_times_s") or [], range_s=o.range_s, formats=robot_formats,
+                            info=info, limits=limits, qc=o.qc if per_piece else "FAIL", source=path,
                             fk=fk if per_piece else None)
+        if "physics" in o.formats and res["pieces"]:  # 물리 값: each piece's part of the harness run
+            from . import sim_export
+
+            sim = self.batch.sim_file(item.robot)
+            done = sim_export.save_parts(sim, folder, [e["name"] for e in res["pieces"]],
+                                         [(e["start_s"], e["end_s"]) for e in res["pieces"]],
+                                         info={"motion_source": os.path.abspath(path), "source_sha256": sha},
+                                         avoid=[f for e in res["pieces"] for f in e["files"]])
+            for e, d in zip(res["pieces"], done):
+                e["files"] = e["files"] + d["files"]
+                e["physics"] = {"info": d["info"], "ticks": d["ticks"], "realistic_pct": d["realistic_pct"],
+                                "unreal_s": d["unreal_s"], "falls": d["falls"]}
 
         def rel(p):
             return os.path.relpath(p, self.out).replace("\\", "/") if p else None
 
         session = os.path.relpath(folder, self.out).replace("\\", "/")
         for e in res["pieces"]:
+            if e.get("physics"):
+                e["physics"] = {**e["physics"], "info": rel(e["physics"]["info"])}
             e.update({"files": [rel(p) for p in e["files"]], "labels": rel(e.get("labels")), "info": rel(e.get("info")),
                       "source": os.path.abspath(path), "source_sha256": sha, "session": "" if session == "." else session,
                       "source_qc": row.get("qc"), "retarget_score": row.get("retarget_score"), **said, **whole,
@@ -690,7 +715,7 @@ class Exporter:
             "cut": asdict(o.cut) if o.cut is not None else None,
             "cut_text": o.cut.describe() if o.cut is not None else None,
             "range_s": list(o.range_s) if o.range_s else None,
-            "formats": list(o.formats), "format_notes": {f: FORMATS[f] for f in o.formats},
+            "formats": list(o.formats), "format_notes": {f: FORMATS.get(f) or SIM_FORMAT.get(f) for f in o.formats},
             "totals": {"motions": n_files, "exported_motions": len({c["source"] for c in clips}), "clips": len(clips),
                        "seconds": round(out_s, 3), "source_seconds": round(totals["source_s"], 3),
                        "cut_seconds": round(totals["cut_s"], 3), "short_seconds": round(totals["short_s"], 3),

@@ -5,6 +5,7 @@ Not imported by retlens: retlens.io.fbx starts Blender with it.
     dump    <in.fbx> <out.npz> [take]   world joint positions / frames of the armature, and the objects
     props   <in.fbx> <out.npz> [take]   every node of a props-only file (a mocap system's rigid bodies)
     bvh2fbx <in.bvh> <out.fbx> <scale>  BVH -> FBX (armature only, every frame baked)
+    cut     <in.fbx> <job.json>         a person FBX (and its take's prop files) cut into pieces (cut())
 
 Blender's FBX importer converts the file to Blender's frame (Z-up, -Y forward,
 meters), which is the project frame too. Joint = bone head; joint frame = the
@@ -371,6 +372,156 @@ def bvh2fbx(src, out, scale):
           f"{scene.render.fps / scene.render.fps_base:g} fps)", flush=True)
 
 
+def fcurves_of(act):
+    """The F-curves of an action: its own list, or (a layered action of Blender 4.4+) those of its channel bags."""
+    out = list(getattr(act, "fcurves", None) or [])
+    if out:
+        return out
+    for layer in getattr(act, "layers", ()):
+        for strip in layer.strips:
+            for bag in getattr(strip, "channelbags", ()):
+                out += list(bag.fcurves)
+    return out
+
+
+def shift_keys(ds):
+    """Move every key of every action (and its handles) ds frames."""
+    for act in bpy.data.actions:
+        for fc in fcurves_of(act):
+            pts = fc.keyframe_points
+            if not len(pts):
+                continue
+            buf = np.empty(2 * len(pts))
+            for attr in ("co", "handle_left", "handle_right"):
+                pts.foreach_get(attr, buf)
+                buf[0::2] += ds
+                pts.foreach_set(attr, buf)
+            fc.update()
+
+
+REST_GAP = 100000  # frames before the first key where key_rest keys the rest pose for export_all
+IDENTITY = {"location": (0.0, 0.0, 0.0), "rotation_quaternion": (1.0, 0.0, 0.0, 0.0), "rotation_euler": (0.0, 0.0, 0.0),
+            "rotation_axis_angle": (0.0, 0.0, 1.0, 0.0), "scale": (1.0, 1.0, 1.0)}
+
+
+def key_rest(at):
+    """Key every animated armature's pose bones at their rest pose (the identity pose) at frame `at`, far before
+    every key. Blender's FBX exporter writes the bones' pose at the current frame as their rest (an armature that
+    deforms no mesh gets no bind pose), so export_all with the current frame there writes the file's own rest pose
+    (a mocap file's T-pose) whatever frame a piece starts at; otherwise each piece would carry the pose of whatever
+    frame was current as its rest. Only channels with curves are keyed (one without holds its value in every frame
+    anyway); the key holds (constant) until the file's first key, before every exported frame."""
+    for o in bpy.context.scene.objects:
+        if o.type != "ARMATURE" or not o.animation_data or not o.animation_data.action:
+            continue
+        for fc in fcurves_of(o.animation_data.action):
+            prop = fc.data_path.rsplit(".", 1)[-1]
+            if fc.data_path.startswith("pose.bones[") and fc.array_index < len(IDENTITY.get(prop, ())):
+                k = fc.keyframe_points.insert(at, IDENTITY[prop][fc.array_index], options={"FAST"})
+                k.interpolation = "CONSTANT"
+                fc.update()
+
+
+def use_take(take):
+    """Put every object of the scene on its action of that take ("<object>|<take>"), as dump_props reads a take; an
+    object the take does not key keeps none (its rest pose). False when no object has one."""
+    found = False
+    for o in bpy.context.scene.objects:
+        acts = [a for a in bpy.data.actions if a.name == f"{o.name}|{take}"]
+        if acts:
+            ad = o.animation_data or o.animation_data_create()
+            ad.action = acts[0]
+            slots = getattr(acts[0], "slots", None)
+            if slots is not None and len(slots) and hasattr(ad, "action_slot"):
+                ad.action_slot = slots[0]
+            found = True
+        elif o.animation_data is not None and o.animation_data.action is not None:
+            o.animation_data.action = None
+    return found
+
+
+def export_all(out):
+    """The whole scene as an FBX, every frame of the scene's range baked (no key reduction)."""
+    os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
+    bpy.ops.export_scene.fbx(filepath=out, use_selection=False, add_leaf_bones=False, bake_anim=True,
+                             bake_anim_use_all_bones=True, bake_anim_use_nla_strips=False,
+                             bake_anim_use_all_actions=False, bake_anim_force_startend_keying=True,
+                             bake_anim_step=1.0, bake_anim_simplify_factor=0.0, apply_unit_scale=True,
+                             axis_forward="-Z", axis_up="Y")
+
+
+def cut(src, job_path):
+    """Cut a person FBX into pieces (retlens.human_export). job.json: {"pieces": [{"i0", "i1", "out", "props_out":
+    [path | null per prop file]}], "skip": frames dropped at the start, "take": the armature's take ("" = its own),
+    "props": [{"file", "take"}], "result": where to write what was done}. i0 / i1 are frames of the motion as
+    retlens.io.fbx reads it (0 = the first key of the armature's action, plus skip): the piece is frames i0 to before
+    i1, written from frame 0 (keys moved), every frame baked, the whole file (armatures, meshes, empties). A prop file
+    keeps the capture's clock (keys at frame = time x its integer rate, as here), so its piece is the same stretch of
+    time, from frame 0 too."""
+    import json
+
+    with open(job_path, encoding="utf-8") as f:
+        job = json.load(f)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    held = import_fbx(src)
+    arm = armature_with_action()
+    take = job.get("take") or ""
+    if take:
+        match = [a for a in bpy.data.actions if a.name == take or a.name.split("|")[-1] == take]
+        if not match:
+            fail(f"no take {take!r}; takes: {[a.name for a in bpy.data.actions]}")
+        arm.animation_data.action = match[0]
+    act = arm.animation_data.action if arm.animation_data else None
+    if act is None:
+        fail("the armature has no animation")
+    scene = bpy.context.scene
+    key_fps = scene.render.fps
+    first = int(round(act.frame_range[0])) + int(job.get("skip", 0))
+    rest = first - REST_GAP
+    key_rest(rest)
+    res = {"key_fps": key_fps, "first_frame": first, "first_keys_held": held, "person": [], "props": []}
+    offset = 0  # keys are now this many frames from where the file had them
+    for p in job["pieces"]:
+        f0, n = first + int(p["i0"]), int(p["i1"]) - int(p["i0"])
+        if -f0 - offset:
+            shift_keys(-f0 - offset)
+        offset = -f0
+        scene.frame_start, scene.frame_end = 0, max(0, n - 1)
+        scene.frame_set(rest + offset)  # the rest pose: the exporter writes the current pose as the bones' rest
+        export_all(p["out"])
+        res["person"].append({"out": p["out"], "file_frames": [f0, f0 + n - 1], "frames": n})
+    for k, prop in enumerate(job.get("props") or []):
+        outs = [(p, (p.get("props_out") or [])[k] if k < len(p.get("props_out") or []) else None)
+                for p in job["pieces"]]
+        if not any(o for _p, o in outs):
+            continue
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        import_fbx(prop["file"])
+        if prop.get("take") and not use_take(prop["take"]):
+            fail(f"{os.path.basename(prop['file'])}: no take {prop['take']!r}")
+        scene = bpy.context.scene
+        pk = scene.render.fps
+        prest = int(round(first * pk / key_fps)) - REST_GAP
+        key_rest(prest)
+        offset = 0
+        for p, out in outs:
+            if not out:
+                continue
+            f0 = int(round((first + int(p["i0"])) * pk / key_fps))
+            n = max(1, int(round((int(p["i1"]) - int(p["i0"])) * pk / key_fps)))
+            if -f0 - offset:
+                shift_keys(-f0 - offset)
+            offset = -f0
+            scene.frame_start, scene.frame_end = 0, n - 1
+            scene.frame_set(prest + offset)
+            export_all(out)
+            res["props"].append({"file": prop["file"], "out": out, "file_frames": [f0, f0 + n - 1], "frames": n,
+                                 "key_fps": pk})
+    with open(job["result"], "w", encoding="utf-8") as f:
+        json.dump(res, f, indent=1)
+    print(f"[blender_fbx] {src}: {len(res['person'])} pieces, {len(res['props'])} prop pieces", flush=True)
+
+
 if __name__ == "__main__":
     args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     if not args:
@@ -383,6 +534,8 @@ if __name__ == "__main__":
             dump_props(*rest_args)
         elif mode == "bvh2fbx":
             bvh2fbx(*rest_args)
+        elif mode == "cut":
+            cut(*rest_args)
         else:
             fail(f"unknown mode {mode!r}")
     except SystemExit:

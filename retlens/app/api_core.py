@@ -206,6 +206,8 @@ def item_info(scene: MotionScene, item: Item, metrics: bool = True) -> dict:
             out["physics"]["fall_diagnosis_error"] = diags["fall_diagnosis_error"]
         if shown is not item or sim:
             out["physics"]["metrics"] = {k: v for k, v in shown.metrics.items() if k.startswith("phys_")}
+            if shown.info.get("policy_replay"):  # the MuJoCo result: pose + 50 Hz signals (retlens.sim_export)
+                out["physics"]["result_file"] = os.path.abspath(shown.source)
     return jsonable(out)
 
 
