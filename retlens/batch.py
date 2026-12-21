@@ -65,6 +65,7 @@ EXPORT_FOLDER = "retlens_export"  # the window's default folder for 로봇 모�
 # (key, column title, format) of the table and the CSV, in order
 COLUMNS = [
     ("name", "모션", "{}"), ("folder", "폴더", "{}"), ("duration_s", "길이 (s)", "{:.1f}"),
+    ("trim", "트리밍 (s)", "{}"),  # the window's 트리밍 record (retlens.trims): the kept time, not measured here
     ("good_frames_pct", "무결함 프레임 (%)", "{:.0f}"), ("correction", "자동 보정", "{}"),
     ("good_frames_before_pct", "보정 전 무결함 프레임 (%)", "{:.0f}"), ("worst_problem", "가장 큰 문제", "{}"),
     ("bad_pose_pct", "자세 어긋남 (%)", "{:.1f}"), ("bad_joint_pct", "관절 한계 (%)", "{:.1f}"),
@@ -776,11 +777,13 @@ def cell(row: dict, key: str, fmt: str) -> str:
 
 
 def write_csv(rows: list[dict], path: str) -> str:
-    """One line per row with the table's columns (UTF-8 with BOM: Excel reads the Korean)."""
+    """One line per row with the table's columns (UTF-8 with BOM: Excel reads the Korean). The 트리밍 column is
+    the window's record, so it is left out when no row has one (a command-line batch)."""
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    cols = [c for c in COLUMNS if c[0] != "trim" or any(r.get("trim") for r in rows)]
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow([title for _k, title, _f in COLUMNS])
+        w.writerow([title for _k, title, _f in cols])
         for r in rows:
-            w.writerow([cell(r, k, fmt) for k, _t, fmt in COLUMNS])
+            w.writerow([cell(r, k, fmt) for k, _t, fmt in cols])
     return os.path.abspath(path)

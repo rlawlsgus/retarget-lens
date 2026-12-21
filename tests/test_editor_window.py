@@ -412,7 +412,7 @@ def test_drag_a_bar_end_to_trim_and_save_all(tmp_path, monkeypatch):
         (s0, e0), = sc.cut_spans(a)
         assert abs(s0 - (dur - 0.5)) < 2.0 / fps and e0 == round(dur, 6) and win.selected is a
         assert win.a_undo.text() == f"되돌리기: 끝 트리밍 ({a.label})"
-        win.save_all_as()
+        win.a_save_all_as.trigger()  # the menu (its checked=False is no list of motions)
         for _ in range(600):
             APP.processEvents()
             if not win._saving_all:
@@ -1021,6 +1021,89 @@ def test_compare_tab_correction_effect(tmp_path, monkeypatch):
         sc.remove(other)
         p.refresh()  # a motion closed leaves the table
         assert p.motions.rowCount() == 1 and p.headline.text().startswith("무결함 프레임 60% → 70%")
+    finally:
+        if win is not None:
+            win.hide()
+            win.deleteLater()
+            QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            APP.processEvents()
+        sc.runner.shutdown()
+        server.stop()
+
+
+def test_trimming_the_dataset_one_motion_after_another(tmp_path, monkeypatch):
+    """데이터셋 탭의 트리밍: the first motion without a record opens with its long still ends cut (a second kept), Q / W
+    move an end to the playhead, PgDn records it in the folder's table and opens the next one (the first closed),
+    the 트리밍 column shows the records, and turning it off records the one it is on and leaves it open."""
+    import time
+
+    import viser
+
+    from retlens import batch, trims
+    from retlens.app import editor
+    from retlens.app import scene as scmod
+    from retlens.synthetic import walking_bvh_text
+
+    user = tmp_path / "user"
+    user.mkdir()
+    (user / "settings.json").write_text(json.dumps({"api_enabled": False}), encoding="utf-8")
+    monkeypatch.setenv("RETLENS_USER_DIR", str(user))
+    monkeypatch.setattr(editor, "app_settings", lambda: QSettings(str(tmp_path / "layout.ini"), QSettings.IniFormat))
+    shoot = tmp_path / "shoot"
+    for name in ("a_walk", "b_walk"):
+        (shoot / "actor_a").mkdir(parents=True, exist_ok=True)
+        (shoot / "actor_a" / f"{name}.bvh").write_text(walking_bvh_text(seconds=3.0, fps=30.0, stand_s=(3.0, 2.0)))
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = viser.ViserServer(host="127.0.0.1", port=port, verbose=False)
+    sc = scmod.MotionScene(server, scmod.load_robot_urdf(DEFAULT_URDF, 0.02, log=lambda *_: None),
+                           scmod.SceneOptions(video_dir=str(tmp_path / "videos")), log=lambda *_: None)
+    win = None
+
+    def wait(cond, what):
+        end = time.time() + 120
+        while not cond():
+            APP.processEvents()
+            assert time.time() < end, what
+            time.sleep(0.02)
+
+    try:
+        win = editor.EditorWindow(sc, f"http://127.0.0.1:{port}")
+        win.auto_setup, win.confirm_unsaved = False, False
+        ds = win.dataset
+        ds.add_folders([str(shoot)])
+        rows = batch.Batch(ds.options()).run(batch.motion_files([str(shoot)]))
+        ds.model.set_rows(rows)
+        assert not win.a_trim_next.isEnabled()
+        ds.trim_btn.setChecked(True)
+        assert win.a_trim_next.isEnabled() and ds.trim_bar.isVisibleTo(ds)
+        wait(lambda: ds.trim_item() is not None, "the first motion opened for 트리밍")
+        a = ds.trim_item()
+        assert os.path.basename(a.source) == "a_walk.bvh"
+        lo, hi = sc.kept_bounds(a)
+        assert abs(lo - 2.0) < 0.3 and abs(hi - 7.0) < 0.3, (lo, hi)  # 3 s still, 3 s walk, 2 s still: 1 s kept
+        assert abs(sc.t - (a.offset + lo)) < 0.05 and "남길 구간" in ds.trim_info.text()
+        sc.seek(a.offset + 2.5)
+        win.trim_here("start")
+        assert abs(sc.kept_bounds(a)[0] - 2.5) < 1e-6
+        win.a_trim_next.trigger()  # PgDn
+        table = os.path.join(str(shoot), trims.TABLE)
+        rec = trims.read(table)[trims.key(a.source)]
+        assert rec["file"] == "actor_a/a_walk.bvh" and rec["start_s"] == 2.5 and abs(rec["end_s"] - hi) < 1e-3
+        assert rec["edited"] == "1" and a not in sc.items  # recorded, closed
+        keys = [k for k, _t, _f in batch.COLUMNS]
+        row = next(r for r in ds.model.rows if r["name"] == "a_walk")
+        assert row["trim"] == trims.text(rec) and not ds.table.isColumnHidden(keys.index("trim"))
+        wait(lambda: ds.trim_item() is not None, "the next motion opened")
+        b = ds.trim_item()
+        assert os.path.basename(b.source) == "b_walk.bvh" and sc.cut_spans(b)
+        ds.trim_step(1)  # the last: recorded, it stays
+        assert b in sc.items and trims.key(b.source) in trims.read(table)
+        ds.trim_btn.setChecked(False)
+        assert b in sc.items and not win.a_trim_next.isEnabled() and ds.trim_item() is None
+        ds.trim_btn.setChecked(True)  # everything recorded: nothing opens
+        assert ds._trim_file is None and "기록 2/2" in ds.trim_info.text()
     finally:
         if win is not None:
             win.hide()

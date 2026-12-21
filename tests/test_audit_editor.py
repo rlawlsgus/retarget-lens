@@ -446,7 +446,7 @@ def test_opening_files_counts_and_can_be_cancelled(tmp_path, monkeypatch):
     'FileNotFoundError: [Errno 2] ...'."""
     emitted, statuses = [], []
     win = types.SimpleNamespace(_loading=0, _load_total=0, _load_done=0, _load_cancelled=0, _pending_labels={},
-                                _load_cancel=threading.Event(), _without_props=lambda p: (p, ""),
+                                _open_hooks={}, _load_cancel=threading.Event(), _without_props=lambda p: (p, ""),
                                 status=lambda *a: statuses.append(a[0]), _refresh_status=lambda: None,
                                 bridge=types.SimpleNamespace(added=types.SimpleNamespace(emit=emitted.append)),
                                 scene=types.SimpleNamespace(add=lambda p: pytest.fail("a cancelled file is opened"),
@@ -473,8 +473,8 @@ def test_a_motion_the_api_opened_is_not_one_of_the_files_opening(tmp_path, monke
 
     monkeypatch.setattr(editor, "QMessageBox", _NoBox)
     win = types.SimpleNamespace(_loading=2, _load_total=2, _load_done=0, _load_cancelled=0, _pending_labels={},
-                                status=lambda *a: None, _refresh_status=lambda: None, select=lambda it: None,
-                                scene=types.SimpleNamespace(items=[], fit_camera=lambda: None))
+                                _open_hooks={}, status=lambda *a: None, _refresh_status=lambda: None,
+                                select=lambda it: None, scene=types.SimpleNamespace(items=[], fit_camera=lambda: None))
 
     def item(name):
         return Item(label=name, source=str(tmp_path / f"{name}.bvh"), kind="BVH", robot=types.SimpleNamespace())
@@ -533,8 +533,8 @@ def test_open_errors_read_as_korean_messages(tmp_path, monkeypatch):
     monkeypatch.setattr(editor, "QMessageBox", _Box)
     _Box.shown, _Box.click = [], None
     win = types.SimpleNamespace(_loading=1, _load_done=0, _load_total=1, _load_cancelled=0, _pending_labels={},
-                                status=lambda *a: None, _refresh_status=lambda: None, open_settings=lambda: None,
-                                scene=types.SimpleNamespace(log=lambda m: None))
+                                _open_hooks={}, status=lambda *a: None, _refresh_status=lambda: None,
+                                open_settings=lambda: None, scene=types.SimpleNamespace(log=lambda m: None))
     bad = "a.fbx: RuntimeError: Blender failed (2): ASCII FBX files are not supported"  # the file, not the setup
     editor.EditorWindow._on_added(win, (fbx, bad))
     assert "[환경 설정 열기]" not in _Box.shown and "[닫기]" in _Box.shown
@@ -552,8 +552,8 @@ def test_settings_are_offered_only_for_a_missing_tool_or_model(tmp_path, monkeyp
 
     monkeypatch.setattr(editor, "QMessageBox", _Box)
     win = types.SimpleNamespace(_loading=1, _load_done=0, _load_total=1, _load_cancelled=0, _pending_labels={},
-                                status=lambda *a: None, _refresh_status=lambda: None, open_settings=lambda: None,
-                                scene=types.SimpleNamespace(log=lambda m: None))
+                                _open_hooks={}, status=lambda *a: None, _refresh_status=lambda: None,
+                                open_settings=lambda: None, scene=types.SimpleNamespace(log=lambda m: None))
 
     def offered(path, e):
         _Box.shown, _Box.click, win._loading = [], None, 1
@@ -584,7 +584,7 @@ def test_physics_errors_show_in_the_dataset_tab(monkeypatch):
          "labelled": 0, "with_objects": 0}
     panel = types.SimpleNamespace(model=types.SimpleNamespace(rows=[{}, {}, {}]), _running=False, folders=["x"],
                                   _total=3, physics=types.SimpleNamespace(isChecked=lambda: True), summary=_W(),
-                                  headline=_W())
+                                  headline=_W(), trim_show=lambda: None)
     monkeypatch.setattr(editor.batch, "totals", lambda rows: t)
     editor.DatasetPanel._show_totals(panel)  # totals from before phys_errors was counted
     assert "물리 오류" not in panel.summary.text

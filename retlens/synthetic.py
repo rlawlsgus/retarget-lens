@@ -37,8 +37,10 @@ _END_SITES = {"LeftToe": (0, 0, 5), "RightToe": (0, 0, 5), "Head": (0, 15, 0),
 _ROT = "Zrotation Xrotation Yrotation"
 
 
-def walking_bvh_text(seconds: float = 6.0, fps: float = 60.0, speed_cm_s: float = 110.0) -> str:
-    """A crude walk cycle as BVH text (cm, Y-up)."""
+def walking_bvh_text(seconds: float = 6.0, fps: float = 60.0, speed_cm_s: float = 110.0,
+                     stand_s: tuple[float, float] = (0.0, 0.0)) -> str:
+    """A crude walk cycle as BVH text (cm, Y-up); stand_s: seconds standing still in its first pose before the walk
+    and in its last pose after it (a take's idle ends)."""
     children: dict[str, list[str]] = {}
     for name, parent, _ in _SKELETON:
         children.setdefault(parent, []).append(name)
@@ -79,8 +81,9 @@ def walking_bvh_text(seconds: float = 6.0, fps: float = 60.0, speed_cm_s: float 
     rot["RightForeArm"][:, 2] = 20
     hips = np.stack([np.zeros(n), 95 - 2 * np.abs(np.sin(phase)), speed_cm_s * t], -1)
 
-    lines += ["MOTION", f"Frames: {n}", f"Frame Time: {1.0 / fps:.8f}"]
-    for i in range(n):
+    frames = [0] * int(round(stand_s[0] * fps)) + list(range(n)) + [n - 1] * int(round(stand_s[1] * fps))
+    lines += ["MOTION", f"Frames: {len(frames)}", f"Frame Time: {1.0 / fps:.8f}"]
+    for i in frames:
         vals = list(hips[i])
         for name in order:
             vals += list(rot[name][i])

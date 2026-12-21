@@ -573,8 +573,9 @@ def cut(args) -> dict:
     (retlens.human_export: BVH, FBX with its take's prop files, AMASS npz) with its labels and a json per part, no
     retargeting. Parts: the whole motion, --range of it, without the --remove spans, cut again at the --split times;
     with --by-track one part per segment of that label track, named by its label; with --units one part per
-    최소 단위 (retlens.units: a carry each), named <name>_01..., the units in the 최소단위 label track. Exit code 1
-    when no motion could be cut, 2 when some could not."""
+    최소 단위 (retlens.units: a carry each), named <name>_01..., the units in the 최소단위 label track; with --trims
+    each file of a 트리밍 table (retlens.trims) as its recorded range, under --out in its folder below the table's
+    (files given: only those). Exit code 1 when no motion could be cut, 2 when some could not."""
     from retlens import human_export as hx
     from retlens import motion_labels
     from retlens.compare import find_take, load_skeleton
@@ -587,9 +588,16 @@ def cut(args) -> dict:
         raise ValueError("--units는 --by-track / --remove / --split과 함께 쓰지 않습니다 (최소 단위가 곧 조각)")
     out_dir = os.path.abspath(args.out)
     rows, planned = [], {}
-    for f in args.files:
+    jobs = [(f, tuple(args.range) if args.range else None, out_dir) for f in args.files]  # (file, range, folder)
+    if args.trims:
+        jobs = _trim_jobs(args, out_dir, rows)
+    elif not args.files:
+        raise ValueError("자를 파일을 주세요 (또는 --trims 트리밍 표)")
+    for f, rng, odir in jobs:
         _log(f"cutting {f}")
         row = {"file": os.path.abspath(f)}
+        if args.trims:
+            row["trim"] = list(rng)
         try:
             src, also = f, []
             if f.lower().endswith(".c3d"):
@@ -612,8 +620,8 @@ def cut(args) -> dict:
             stem = args.name or os.path.splitext(os.path.basename(f))[0]
             if args.by_track:
                 segs = hx.track_parts(lab, args.by_track, fps, dur) if lab is not None else []
-                if args.range:
-                    lo, hi = args.range
+                if rng:
+                    lo, hi = rng
                     segs = [(max(a, lo), min(b, hi), t) for a, b, t in segs if min(b, hi) - max(a, lo) > 0.5 / fps]
                 if not segs:
                     raise ValueError(f"라벨 트랙 '{args.by_track}'에 구간이 없습니다"
@@ -624,7 +632,7 @@ def cut(args) -> dict:
             elif args.units:
                 from retlens import units as un
 
-                found = un.find_units(human, dur, tuple(args.range) if args.range else None)
+                found = un.find_units(human, dur, rng)
                 if not found["units"]:
                     raise ValueError("; ".join(found["notes"]))
                 parts = [(u["start_s"], u["end_s"]) for u in found["units"]]
@@ -636,14 +644,14 @@ def cut(args) -> dict:
             else:
                 removed = [tuple(r) for r in args.remove or ()]
                 splits = [t for s in args.split or () for t in s]
-                parts = hx.parts_from(human.num_frames, fps, args.range, removed, splits)
+                parts = hx.parts_from(human.num_frames, fps, rng, removed, splits)
                 names = hx.numbered(stem, len(parts))
-            mine = hx.planned_files(human, out_dir, names, lab is not None and not args.no_labels, not args.no_props)
+            mine = hx.planned_files(human, odir, names, lab is not None and not args.no_labels, not args.no_props)
             clash = [p for p in mine if os.path.normcase(p) in planned]
             if clash:
                 raise ValueError(f"앞의 파일({planned[os.path.normcase(clash[0])]})과 같은 이름을 씁니다: "
                                  f"{os.path.basename(clash[0])} (--name으로 다른 이름을)")
-            res = hx.save_human(human, out_dir, names, parts, labels=None if args.no_labels else lab,
+            res = hx.save_human(human, odir, names, parts, labels=None if args.no_labels else lab,
                                 props=not args.no_props, removed=[tuple(r) for r in args.remove or ()],
                                 splits=[t for s in args.split or () for t in s],
                                 info={"motion_file": os.path.abspath(f)} if also else None, progress=_log)
@@ -658,6 +666,33 @@ def cut(args) -> dict:
     return _Exit({"out": out_dir, "motions": rows, "pieces": len(pieces),
                   "seconds": round(sum(p["duration_s"] for p in pieces), 3)},
                  1 if rows and failed == len(rows) else 2 if failed else 0)
+
+
+def _trim_jobs(args, out_dir: str, rows: list) -> list:
+    """cut --trims: (file, its recorded range, its folder under out_dir as below the table's) of each row of the
+    트리밍 table (a folder: its retlens_trims.csv); files given: only those, the ones without a row go into rows with
+    an error."""
+    from retlens import trims as tr
+
+    if args.range or args.remove or args.split or args.by_track or args.units or args.name:
+        raise ValueError("--trims는 --range / --remove / --split / --by-track / --units / --name과 함께 쓰지 않습니다 "
+                         "(표에 기록한 구간이 곧 조각)")
+    table = os.path.abspath(args.trims)
+    if os.path.isdir(table):
+        table = os.path.join(table, tr.TABLE)
+    if not os.path.isfile(table):
+        raise FileNotFoundError(f"트리밍 표가 없습니다: {table}")
+    recs = tr.read(table)
+    if not recs:
+        raise ValueError(f"트리밍 표에 기록이 없습니다: {table}")
+    base = os.path.dirname(table)
+    only = {tr.key(f): f for f in args.files}
+    for k, f in only.items():
+        if k not in recs:
+            rows.append({"file": os.path.abspath(f), "error": f"트리밍 표에 이 파일의 기록이 없습니다: {table}"})
+    return [(r["path"], (r["start_s"], r["end_s"]),
+             os.path.join(out_dir, os.path.dirname(os.path.relpath(r["path"], base))))
+            for k, r in recs.items() if not only or k in only]
 
 
 def find_units(args) -> dict:
@@ -847,8 +882,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--summary", action="store_true", help="counts and tracks only, not every segment")
     p = sub.add_parser("cut", help="사람 모션 저장: cut human motion files and write the pieces in their own format "
                                    "(BVH, FBX + prop files, AMASS npz) with labels and a json each (no retargeting)")
-    p.add_argument("files", nargs="+", help="human motion files (a C3D: its solved BVH / FBX / AMASS)")
+    p.add_argument("files", nargs="*", help="human motion files (a C3D: its solved BVH / FBX / AMASS); with --trims: "
+                                            "only these of the table")
     p.add_argument("--out", required=True, help="folder for the pieces")
+    p.add_argument("--trims", default=None, metavar="TABLE",
+                   help="트리밍 table (retlens_trims.csv, or its folder): each file in it cut to its recorded range, "
+                        "written under --out in its folder below the table's (FBX with its prop files)")
     p.add_argument("--range", nargs=2, type=float, default=None, metavar=("START", "END"),
                    help="keep only this time range (seconds)")
     p.add_argument("--remove", nargs=2, type=float, action="append", default=None, metavar=("START", "END"),

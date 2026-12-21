@@ -48,7 +48,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QToolButton, QToolTip, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from .. import autolabel, batch, cmu_labels, dataset, human_export, motion_labels, problems, sim_export, units
+from .. import autolabel, batch, cmu_labels, dataset, human_export, motion_labels, problems, sim_export, trims, units
 from .. import data_quality as dq
 from . import export_dialogs, update_ui
 from . import session as work
@@ -3465,7 +3465,7 @@ LABEL_SOURCES = {"file": "파일", "auto": "자동"}  # where a row's labels cam
 # the 데이터셋 table's columns (retlens.batch.COLUMNS): shown at first, shown once a row has a value, the rest from
 # the header's right-click menu (the user's picks are kept)
 BATCH_SHOWN = ("name", "folder", "duration_s", "good_frames_pct", "worst_problem", "qc")
-BATCH_WHEN_FILLED = ("correction", "good_frames_before_pct", "objects", "hand_obj_reach_pct", "labels", "label_segments",
+BATCH_WHEN_FILLED = ("trim", "correction", "good_frames_before_pct", "objects", "hand_obj_reach_pct", "labels", "label_segments",
                      "phys_falls", "phys_first_cause", "phys_harness_pct", "phys_realistic_pct",
                      "phys_ok", "phys_error", "error", "props_error", "take_warning", "file_warnings")
 
@@ -3588,6 +3588,10 @@ class DatasetPanel(QWidget):
         self._stop = False
         self._running = False
         self._filled: set[str] = set()  # columns some row has a value in
+        self._trims: dict[str, dict] = {}  # 트리밍 records of the folders' tables (retlens.trims), by file key
+        self._trim_item: Item | None = None  # the motion 트리밍 opened (closed when it moves on)
+        self._trim_file: str | None = None  # ... the file it is on (opening, or open)
+        self._trim_suggest: dict | None = None  # retlens.trims.suggest of that motion
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 4, 4, 4)
         top = QHBoxLayout()
@@ -3619,6 +3623,15 @@ class DatasetPanel(QWidget):
         self.export_btn.setToolTip("기준을 넘는 모션을 한 폴더에 로봇 모션·라벨·manifest로 모읍니다(문제 구간을 잘라 낼 수 있음)")
         self.export_btn.clicked.connect(self.export)
         top.addWidget(self.export_btn)
+        self.trim_btn = QPushButton("트리밍")
+        self.trim_btn.setCheckable(True)
+        self.trim_btn.setToolTip(
+            "표의 모션을 하나씩 열어 앞뒤의 너무 긴 서 있기를 잘라 낼 곳을 정합니다. 열면 자를 곳이 미리 놓여 있습니다"
+            f"(움직이기 {trims.PAD_S:g}초 전부터 멈추고 {trims.PAD_S:g}초 뒤까지). Q·W: 재생 위치에서 시작·끝 자르기(막대 끝을 "
+            "끌어도 됨), PgDn: 기록하고 다음 모션, PgUp: 기록하고 이전 모션. 다른 줄을 두 번 눌러도 기록하고 넘어갑니다. "
+            f"구간은 폴더의 {trims.TABLE}에 쌓이고 원본 파일은 그대로입니다")
+        self.trim_btn.toggled.connect(self._trim_toggled)
+        top.addWidget(self.trim_btn)
         self.stop = QPushButton("멈춤")  # in 시작's place while it runs
         self.stop.setToolTip("지금 모션이 끝나면 멈춥니다. 다시 시작하면 남은 것부터 합니다")
         self.stop.setVisible(False)
@@ -3646,6 +3659,21 @@ class DatasetPanel(QWidget):
         more.setMenu(menu)
         top.addWidget(more)
         lay.addLayout(top)
+        self.trim_bar = QWidget()  # while 트리밍 is on
+        tb = QHBoxLayout(self.trim_bar)
+        tb.setContentsMargins(0, 0, 0, 0)
+        self.trim_prev = QPushButton("◀ 기록하고 이전 (PgUp)")
+        self.trim_prev.clicked.connect(lambda: self.trim_step(-1))
+        tb.addWidget(self.trim_prev)
+        self.trim_next = QPushButton("기록하고 다음 ▶ (PgDn)")
+        self.trim_next.clicked.connect(lambda: self.trim_step(1))
+        tb.addWidget(self.trim_next)
+        self.trim_info = QLabel()
+        self.trim_info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.trim_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        tb.addWidget(self.trim_info, 1)
+        self.trim_bar.setVisible(False)
+        lay.addWidget(self.trim_bar)
         self.headline = QLabel()  # the dataset's 무결함 프레임 (and before -> after with 자동 보정), once rows have it
         f = self.headline.font()
         f.setPointSizeF(f.pointSizeF() * 1.2)
@@ -3760,12 +3788,15 @@ class DatasetPanel(QWidget):
                 self.folders.append(f)
         self.where.setText(" · ".join(os.path.basename(f) or f for f in self.folders) or "폴더를 더하세요")
         self.where.setToolTip("\n".join(self.folders))
+        self._load_trims()
         if not self.model.rows and not self._running:
             self._show_totals()
 
     def _clear(self) -> None:
         if self._running:
             return
+        if self.trim_btn.isChecked():
+            self.trim_btn.setChecked(False)  # records the motion it is on
         self._cache_fill += 1
         self._from_cache = False
         self.folders = []
@@ -3852,6 +3883,7 @@ class DatasetPanel(QWidget):
         self._filled = set()
         self._total, self._from_cache = total, True
         for r in rows:
+            self._trim_cell(r)
             self._filled |= {k for k in BATCH_WHEN_FILLED
                              if r.get(k) not in (None, "") and (r.get(k) != 0 or k == "phys_falls")}
         self.model.set_rows(rows)
@@ -3985,6 +4017,7 @@ class DatasetPanel(QWidget):
                               out, self.win.open_path)
 
     def _row_done(self, done: int, total: int, row: dict) -> None:
+        self._trim_cell(row)
         self.model.add(row)
         self.progress.setValue(done)
         filled = {k for k in BATCH_WHEN_FILLED  # a count of 0 says nothing, except 0 falls
@@ -4031,6 +4064,7 @@ class DatasetPanel(QWidget):
     _from_cache = False  # the rows came from the cache (a work session opened), not from a run
 
     def _show_totals(self) -> None:
+        self.trim_show()  # its count of rows too
         if not self.model.rows:
             self.headline.setVisible(False)
             self.summary.setText("" if self._running else
@@ -4065,7 +4099,10 @@ class DatasetPanel(QWidget):
     def _open(self, index) -> None:
         row = self._row(index)
         if row.get("file"):
-            self.win.add_paths([row["file"]])
+            if self.trim_btn.isChecked():
+                self.trim_open(row)
+            else:
+                self.win.add_paths([row["file"]])
 
     def selected_rows(self) -> list[dict]:
         """The rows picked in the table, in the order shown."""
@@ -4074,9 +4111,11 @@ class DatasetPanel(QWidget):
 
     def open_selected(self) -> None:
         """Enter / 선택한 N개 열기: the picked rows' motions (those that read), in the order shown."""
-        files = [r["file"] for r in self.selected_rows() if r.get("file") and not r.get("error")]
-        if files:
-            self.win.add_paths(files)
+        rows = [r for r in self.selected_rows() if r.get("file") and not r.get("error")]
+        if rows and self.trim_btn.isChecked():  # 트리밍 has one motion open at a time: the first picked
+            self.trim_open(rows[0])
+        elif rows:
+            self.win.add_paths([r["file"] for r in rows])
 
     def copy_selected(self) -> None:
         """Ctrl+C: the picked rows (all when none is), the columns shown, as tab-separated text with the column names
@@ -4108,6 +4147,8 @@ class DatasetPanel(QWidget):
             m.addAction(f"선택한 {len(picked)}개 열기", self.open_selected)
             m.addAction(f"선택한 {len(picked)}줄 복사 (엑셀용)", self.copy_selected)
         else:
+            if self.trim_btn.isChecked():
+                m.addAction("트리밍으로 열기", lambda: self.trim_open(row))
             m.addAction("열기", lambda: self.win.add_paths([row["file"]]))
             m.addAction("파일 위치 열기", lambda: self.win.show_in_folder(row["file"]))
             m.addAction("이 줄 복사 (엑셀용)", lambda: (self.table.selectRow(index.row()), self.copy_selected()))
@@ -4121,6 +4162,221 @@ class DatasetPanel(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "일괄 처리 표 저장", start, "CSV (*.csv)")
         if path:
             self.win.status(f"저장함: {batch.write_csv(self.model.rows, path)}", 6000)
+
+    # ------------------------------------------------------------ 트리밍 (retlens.trims)
+    # One motion of the table open at a time with its cut ends placed (its record, else trims.suggest); Q / W move them
+    # to the playhead, PgDn / PgUp (or another row) record its kept time in the folder's table and go on.
+    _trim_owned = False  # 트리밍 opened the motion it is on (closed when it moves on), not the user
+    _trim_failed = False  # the file it is on did not open
+
+    def trim_item(self) -> Item | None:
+        """The motion 트리밍 is on (None: off, still opening, or closed by the user)."""
+        it = self._trim_item
+        return it if it is not None and it in self.win.scene.items else None
+
+    def _load_trims(self) -> None:
+        """The 트리밍 records of the folders' tables (a deeper folder's table wins, as trims.table_for writes there)."""
+        out = {}
+        for d in sorted(self.folders, key=len):
+            try:
+                out.update(trims.read(os.path.join(d, trims.TABLE)))
+            except (OSError, ValueError) as e:
+                self.win.scene.log(f"트리밍 표를 읽지 못함: {d}: {e}")
+        self._trims = out
+        for r in self.model.rows:
+            self._trim_cell(r)
+        self._trim_column_changed()
+
+    def _trim_cell(self, row: dict) -> None:
+        """The row's 트리밍 column from the records."""
+        rec = self._trims.get(trims.key(row["file"])) if self._trims and row.get("file") else None
+        row["trim"] = trims.text(rec)
+
+    def _trim_column_changed(self, rows: range | None = None) -> None:
+        c = next(c for c, (k, *_r) in enumerate(batch.COLUMNS) if k == "trim")
+        rows = range(len(self.model.rows)) if rows is None else rows
+        if len(rows):
+            self.model.dataChanged.emit(self.model.index(rows[0], c), self.model.index(rows[-1], c))
+        if any(r.get("trim") for r in self.model.rows) != ("trim" in self._filled):
+            self._filled ^= {"trim"}
+            self._apply_columns()
+
+    def _trim_toggled(self, on: bool) -> None:
+        self.trim_bar.setVisible(on)
+        for a in (self.win.a_trim_next, self.win.a_trim_prev):
+            a.setEnabled(on)
+        if on:
+            self._load_trims()
+            row = self._trim_neighbour(None, 1, unrecorded=True)  # where the work stopped
+            if row is not None:
+                self.trim_open(row)
+        else:
+            it = self.trim_item()
+            if it is not None:
+                self._trim_record(it)  # it stays open
+            self._trim_item = self._trim_file = self._trim_suggest = None
+        self.trim_show()
+
+    def _shown_rows(self) -> list[dict]:
+        """The table's rows as shown (sorted and filtered) that can be opened."""
+        rows = (self._row(self.proxy.index(r, 0)) for r in range(self.proxy.rowCount()))
+        return [r for r in rows if r.get("file") and not r.get("error")]
+
+    def _trim_neighbour(self, path: str | None, d: int, unrecorded: bool = False) -> dict | None:
+        """The row after (d = 1) or before (-1) path's in the order shown (from the top or the bottom without path);
+        unrecorded: the first such without a record. None at the end."""
+        rows = self._shown_rows()
+        keys = [trims.key(r["file"]) for r in rows]
+        k = trims.key(path) if path else None
+        i = keys.index(k) if k in keys else (-1 if d > 0 else len(rows))
+        j = i + d
+        while 0 <= j < len(rows):
+            if not unrecorded or keys[j] not in self._trims:
+                return rows[j]
+            j += d
+        return None
+
+    def trim_step(self, d: int) -> None:
+        """PgDn / PgUp: record the motion it is on and open the next / previous row of the table."""
+        if not self.trim_btn.isChecked():
+            return
+        row = self._trim_neighbour(self._trim_file, d)
+        if row is None:
+            it = self.trim_item()
+            ok = it is not None and self._trim_record(it)
+            self.win.status(f"트리밍: 표의 {'마지막' if d > 0 else '첫'} 모션입니다" + (" (기록함)" if ok else ""), 6000)
+            self.trim_show()
+            return
+        self.trim_open(row)
+
+    def trim_open(self, row: dict) -> None:
+        """트리밍 on this row's motion: the one it is on recorded and closed first (it stays when that fails), this
+        one opened (or its open copy used) with its cut ends from its record, else from trims.suggest."""
+        path = row.get("file")
+        if not path or row.get("error"):
+            return
+        same = self._trim_file is not None and trims.key(self._trim_file) == trims.key(path)
+        if same and (self.trim_item() is not None or _path_key(path) in self.win._open_hooks):
+            self._trim_select(path)  # on it already (or opening it)
+            return
+        if not self._trim_leave():
+            return
+        self._trim_file, self._trim_item, self._trim_suggest, self._trim_failed = path, None, None, False
+        self._trim_select(path)
+        it = next((x for x in self.win.scene.items if trims.key(x.source) == trims.key(path)), None)
+        if it is not None:  # the user has it open: used as it is, and left open
+            self._trim_ready(it, own=False)
+        else:
+            self.win._open_hooks[_path_key(path)] = self._trim_ready
+            self.win.add_paths([path])
+        self.trim_show()
+
+    def _trim_ready(self, item: Item | None, own: bool = True) -> None:
+        """The motion opened for 트리밍 (None: it did not): its cut ends placed (two undo steps), the playhead at
+        its kept start."""
+        if item is None:
+            self._trim_failed = True
+            self.trim_show()
+            return
+        if self._trim_file is None or trims.key(item.source) != trims.key(self._trim_file):
+            if own and self.trim_btn.isChecked() and not self.win.scene.cut_spans(item):  # it moved on while this
+                # opened: not looked at, closed (turned off: left open)
+                self.win.scene.remove(item, record=False)
+            return
+        sc = self.win.scene
+        self._trim_item, self._trim_owned = item, own
+        h = measured_human(item)
+        self._trim_suggest = trims.suggest(h) if h is not None and h.kind != "markers" else None
+        rec = self._trims.get(trims.key(item.source))
+        dur, frame = item.robot.duration, 1.0 / max(item.robot.fps, 1e-6)
+        if not sc.cut_spans(item):
+            a, b = ((rec["start_s"], rec["end_s"]) if rec else
+                    (self._trim_suggest["start_s"], self._trim_suggest["end_s"]) if self._trim_suggest else (0.0, dur))
+            if a > 0.5 * frame:
+                sc.trim(item, "start", a, ())
+            if b < dur - 0.5 * frame:
+                sc.trim(item, "end", b)
+        lo, _hi = sc.kept_bounds(item)
+        self.win.select(item)
+        sc.seek(item.offset + lo)
+        self.win._refresh_label_actions()
+        self.trim_show()
+
+    def _trim_leave(self) -> bool:
+        """Record the motion it is on and close it when 트리밍 opened it; False when it has to stay (not recorded,
+        or unsaved label edits kept)."""
+        it = self.trim_item()
+        if it is None:
+            self._trim_item = None
+            return True
+        if not self._trim_record(it):
+            return False
+        if self._trim_owned:
+            sc = self.win.scene
+            if sc.labels_dirty(it) and not self.win._confirm_discard_labels([it], "다음 모션으로 넘어가면", trims=False):
+                return False
+            sc.remove(it, record=False)
+        self._trim_item = None
+        return True
+
+    def _trim_record(self, item: Item) -> bool:
+        """The motion's kept time (from the end of a cut at its start to the start of a cut at its end) into its
+        folder's table; False (and a box saying why) when the table could not be written."""
+        sc = self.win.scene
+        lo, hi = sc.kept_bounds(item)
+        table = trims.table_for(item.source, self.folders)
+        try:
+            row = trims.record(table, item.source, lo, hi, item.robot.duration, self._trim_suggest)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "트리밍 기록", f"기록하지 못했습니다: {e}\n\n{table}\n\n표 파일이 엑셀 같은 다른 "
+                                               "프로그램에 열려 있으면 닫고 다시 하세요.")
+            return False
+        k = trims.key(item.source)
+        self._trims[k] = row
+        sc.trim_saved[item] = sc._trim(item)  # recorded: closing it does not ask about unsaved cut time
+        hit = [i for i, r in enumerate(self.model.rows) if r.get("file") and trims.key(r["file"]) == k]
+        for i in hit:
+            self._trim_cell(self.model.rows[i])
+            self._trim_column_changed(range(i, i + 1))
+        self.win.status(f"트리밍 기록: {item.label} {lo:.2f}–{hi:.2f}s ({table})", 6000)
+        return True
+
+    def _trim_select(self, path: str) -> None:
+        """The row of path picked and scrolled to."""
+        k = trims.key(path)
+        for r in range(self.proxy.rowCount()):
+            row = self._row(self.proxy.index(r, 0))
+            if row.get("file") and trims.key(row["file"]) == k:
+                self.table.selectRow(r)
+                self.table.scrollTo(self.proxy.index(r, 0))
+                return
+
+    def trim_show(self) -> None:
+        """The 트리밍 line: how many motions are recorded and what the one it is on keeps."""
+        if not self.trim_btn.isChecked():
+            return
+        files = [r["file"] for r in self.model.rows if r.get("file") and not r.get("error")]
+        done = sum(trims.key(f) in self._trims for f in files)
+        it = self.trim_item()
+        if not files:
+            text = "표에 모션이 없습니다. 폴더를 더하고 시작을 누르세요"
+        elif it is not None:
+            lo, hi = self.win.scene.kept_bounds(it)
+            dur, s = it.robot.duration, self._trim_suggest
+            rec = self._trims.get(trims.key(it.source))
+            text = f"{it.label}: 남길 구간 {lo:.2f}–{hi:.2f}s (앞 {lo:.1f}초, 뒤 {max(dur - hi, 0.0):.1f}초 자름)"
+            if s:
+                text += f" · 서 있기 처음 {s['still_start_s']:.1f}초, 끝 {s['still_end_s']:.1f}초"
+            if rec and abs(rec["start_s"] - lo) < 1e-3 and abs(rec["end_s"] - hi) < 1e-3:
+                text += " · 기록됨"
+        elif self._trim_file and self._trim_failed:
+            text = f"{os.path.basename(self._trim_file)}을(를) 열지 못했습니다 (PgDn: 다음)"
+        elif self._trim_file:
+            text = f"{os.path.basename(self._trim_file)} 여는 중…"
+        else:
+            text = "줄을 두 번 누르거나 PgDn으로 시작합니다"
+        self.trim_info.setText(f"기록 {done}/{len(files)} · {text} · Q·W: 재생 위치에서 시작·끝 자르기")
+        self.trim_info.setToolTip(self.trim_info.text())
 
 
 class SegmentModel(QAbstractTableModel):
@@ -5004,6 +5260,7 @@ class EditorWindow(QMainWindow):
         self._load_done = self._load_total = self._load_cancelled = 0  # 열기 n/m in the status bar while files load
         self._load_cancel = threading.Event()  # 작업 취소: the files not started yet are left (a new Event after)
         self._pending_labels: dict[str, list[str]] = {}  # label files dropped with their motion, by that file (_path_key)
+        self._open_hooks: dict = {}  # called with the Item once add_paths has opened that file (_path_key): 트리밍
         self.setWindowTitle(APP_NAME)
         self.setAcceptDrops(True)
         self.setDockOptions(QMainWindow.AnimatedDocks | QMainWindow.AllowTabbedDocks | QMainWindow.AllowNestedDocks)
@@ -5175,9 +5432,20 @@ class EditorWindow(QMainWindow):
         self.a_split_file = act("재생 위치에서 파일 나누기", lambda: self.split_file_here(self.selected), "K",
                                 tip="다른 이름으로 저장할 때 고른 모션을 재생 위치에서 두 파일로 나눕니다(예: 왕복을 가기·오기로). "
                                     "라벨 구간 나누기(S)와 다릅니다")
+        self.a_trim_start = act("재생 위치에서 시작 트리밍", lambda: self.trim_here("start"), "Q",
+                                tip="고른 모션의 시작을 재생 위치로 자릅니다: 그 앞 시간이 빠집니다(다른 이름으로 저장할 때, "
+                                    "Ctrl+Z로 되돌림). 데이터셋 탭의 트리밍 중이면 그 모션을 자릅니다")
+        self.a_trim_end = act("재생 위치에서 끝 트리밍", lambda: self.trim_here("end"), "W",
+                              tip="고른 모션의 끝을 재생 위치로 자릅니다: 그 뒤 시간이 빠집니다(Ctrl+Z로 되돌림)")
+        self.a_trim_next = act("트리밍 기록하고 다음 모션", lambda: self.dataset.trim_step(1), "PgDown",
+                               tip="데이터셋 탭의 트리밍: 지금 모션의 남길 구간을 기록하고 표의 다음 모션을 엽니다")
+        self.a_trim_prev = act("트리밍 기록하고 이전 모션", lambda: self.dataset.trim_step(-1), "PgUp",
+                               tip="데이터셋 탭의 트리밍: 지금 모션의 남길 구간을 기록하고 표의 이전 모션을 엽니다")
+        for a in (self.a_trim_next, self.a_trim_prev):  # while 트리밍 is on (DatasetPanel._trim_toggled)
+            a.setEnabled(False)
         self.a_save_as = act("모션 다른 이름으로 저장...", self.save_as_selected, "Ctrl+Alt+S",
                              tip="고른 모션의 로봇 모션을 잘라낸 시간을 빼고 새 이름으로 저장합니다(라벨 함께)")
-        self.a_save_all_as = act("모든 모션 다른 이름으로 저장...", self.save_all_as, "Ctrl+Alt+Shift+S",
+        self.a_save_all_as = act("모든 모션 다른 이름으로 저장...", lambda: self.save_all_as(), "Ctrl+Alt+Shift+S",
                                  tip="타임라인의 모든 모션을 잘라낸 시간을 빼고 한 폴더에 새 이름으로 저장합니다(라벨 함께)")
         self.a_save_labels = act("라벨 CSV로 저장...", lambda: self.selected is not None and
                                  self.save_labels_dialog(self.selected))
@@ -5264,7 +5532,8 @@ class EditorWindow(QMainWindow):
         m.setToolTipsVisible(True)
         for a in (self.a_undo, self.a_redo, None, self.a_rename, self.a_split, self.a_add_seg, self.a_merge_prev,
                   self.a_merge_next, self.a_start_here, self.a_end_here, self.a_delete_seg, self.a_cut_seg,
-                  self.a_split_file, self.a_save_labels, None, self.a_remove, self.a_remove_all):
+                  self.a_split_file, self.a_trim_start, self.a_trim_end, self.a_trim_next, self.a_trim_prev,
+                  self.a_save_labels, None, self.a_remove, self.a_remove_all):
             m.addSeparator() if a is None else m.addAction(a)
         self._refresh_label_actions()
         m = mb.addMenu("보기(&V)")
@@ -5845,6 +6114,7 @@ class EditorWindow(QMainWindow):
             if done["kind"] == "labels":
                 self._pick_after_edit(item, done["segment"])
         self._refresh_label_actions()
+        self.dataset.trim_show()  # a cut undone: the 트리밍 line's kept time follows
         self.status(f"{'다시 실행' if redo else '되돌림'} · {done['what']}", 5000)
         return done
 
@@ -6253,8 +6523,19 @@ class EditorWindow(QMainWindow):
         if self.scene.trim(it, side, t, base):
             lo, hi = self.scene.kept_bounds(it)
             self.status(f"{it.label}: {'시작' if side == 'start' else '끝'} 트리밍 · 남는 {lo:.2f}–{hi:.2f}s "
-                        "(다른 이름으로 저장할 때 빠짐, Ctrl+Z로 되돌림)", 8000)
+                        + ("(PgDn: 기록하고 다음, Ctrl+Z로 되돌림)" if it is self.dataset.trim_item() else
+                           "(다른 이름으로 저장할 때 빠짐, Ctrl+Z로 되돌림)"), 8000)
         self._refresh_label_actions()
+        self.dataset.trim_show()
+
+    def trim_here(self, side: str) -> None:
+        """Q / W: the motion's start or end trimmed at the playhead (the 데이터셋 tab's 트리밍 motion while it is open,
+        else the selected one)."""
+        it = self.dataset.trim_item() or self.selected
+        if it is None or it not in self.scene.items:
+            self.status("트리밍: 모션을 먼저 고르세요", 4000)
+            return
+        self.trim_motion(it, side, self.scene.t - it.offset)
 
     def save_as_selected(self) -> None:
         """Ctrl+Alt+S: the selected motion, or the selected ones together (save_all_as) when several are."""
@@ -6853,10 +7134,16 @@ class EditorWindow(QMainWindow):
                     self.status(f"라벨 파일 {len(pending)}개를 함께 놓아 {os.path.basename(f)}만 {result.label}에 붙였습니다", 10000)
             if len(self.scene.items) == 1 or self._loading == 0:
                 self.scene.fit_camera()
+            hook = self._open_hooks.pop(_path_key(result.source), None)
+            if hook is not None:  # 트리밍 opened it
+                hook(result)
             why = None
         else:
             why = result  # why the file did not open; None: 작업 취소 came first
             self._pending_labels.pop(_path_key(path), None)  # its label file goes nowhere else
+            hook = self._open_hooks.pop(_path_key(path), None)
+            if hook is not None:  # told it did not open
+                hook(None)
             if why is None:
                 self._load_cancelled += 1
         if self._loading == 0:  # the last file of what was opening
