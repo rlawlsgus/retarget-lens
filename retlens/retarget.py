@@ -1053,8 +1053,9 @@ def derive_tpose_config(robot: str, clip: HumanClip) -> tuple[dict, float, dict]
 
     # ground: the feet as GMR will get them (rescaled, root path scaled) -> foot height per frame
     hips_z = clip.info["_hips_z"]
-    foot_z = np.array([[rescale_frame(fr, ratios, girdle)[f"{S}FootMod"][0][2] for S in ("Left", "Right")]
-                       for fr in clip.frames]) - hips_z[:, None] + s_root * hips_z[:, None]
+    feet = (rescale_frame(fr, ratios, girdle) for fr in clip.frames)  # once a frame (each foot did it again)
+    foot_z = np.array([[fr[f"{S}FootMod"][0][2] for S in ("Left", "Right")]
+                       for fr in feet]) - hips_z[:, None] + s_root * hips_z[:, None]
     stance = float(np.percentile(foot_z.min(axis=1), 5))
     ankle_h = _ankle_height(model, data, prof)
     ground = stance - ankle_h
@@ -1107,20 +1108,30 @@ def run_gmr(clip: HumanClip, robot: str, src_human: str, config: dict | None = N
     # floating base around from the default heading (a clip starting ~180 deg away
     # stays tens of degrees off), then converge the limbs on frame 0 so the clip
     # does not start with a jump.
-    ret.update_targets(copy_frame(clip.frames[0]))
-    root_pos, root_quat = ret.scaled_human_data[ret.human_root_name]
-    q = ret.configuration.q.copy()
-    q[:3], q[3:7] = root_pos, quat_normalize(np.asarray(root_quat))
-    ret.configuration.update(q)
-    for _ in range(warmup):  # GMR prints only while it is built, not here
-        ret.retarget(copy_frame(clip.frames[0]))
-    qpos, targets = [], []
-    t0 = time.perf_counter()
-    for i, fr in enumerate(clip.frames):
-        qpos.append(ret.retarget(copy_frame(fr)))
-        targets.append([ret.scaled_human_data[h][0] for h, _ in bodies])
-        if log and (i + 1) % 300 == 0:
-            log(f"  {i + 1}/{len(clip.frames)} frames ({(i + 1) / (time.perf_counter() - t0):.0f} fps)")
+    frames = [copy_frame(fr) for fr in clip.frames]  # rescaled once; GMR's update_targets never changes the arrays
+    pre = ret.offsets_for(frames)  # every frame's rotation offsets at once (offset_human_data, the same numbers)
+
+    def frame(i):
+        ret.offset_frame = (pre, i)
+        return dict(frames[i])
+
+    try:
+        ret.update_targets(frame(0))
+        root_pos, root_quat = ret.scaled_human_data[ret.human_root_name]
+        q = ret.configuration.q.copy()
+        q[:3], q[3:7] = root_pos, quat_normalize(np.asarray(root_quat))
+        ret.configuration.update(q)
+        for _ in range(warmup):  # GMR prints only while it is built, not here
+            ret.retarget(frame(0))
+        qpos, targets = [], []
+        t0 = time.perf_counter()
+        for i in range(len(frames)):
+            qpos.append(ret.retarget(frame(i)))
+            targets.append([ret.scaled_human_data[h][0] for h, _ in bodies])
+            if log and (i + 1) % 300 == 0:
+                log(f"  {i + 1}/{len(frames)} frames ({(i + 1) / (time.perf_counter() - t0):.0f} fps)")
+    finally:
+        ret.offset_frame = None
     return np.array(qpos), {"bodies": bodies, "targets": np.array(targets)}
 
 

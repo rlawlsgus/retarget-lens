@@ -57,7 +57,7 @@ def label(human, context):
     if objs:
         cfg = contact_cfg()
         d, dnotes = object_input(h, objs, pos, dims, floor)
-        res = obs.label_arrays(d, cs.measure(d, cfg), None, cfg)
+        res = obs.label_arrays(d, cs.measure(d, cfg, hands_only=True), None, cfg)
         O, lift, put = obs.take_lanes(res, B["이동"] == "걷기")
         L, lift, put = pl.merge_final(B, {**O, "event_lift": lift, "event_set": put})
         head = f"몸 라벨 + 물체 상태 (물체 {len(objs)}개: {_names([str(x) for x in d['obj_ids']])})"

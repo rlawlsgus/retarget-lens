@@ -1040,8 +1040,9 @@ def test_trimming_the_dataset_one_motion_after_another(tmp_path, monkeypatch):
     import viser
 
     from retlens import batch, trims
-    from retlens.app import editor
+    from retlens.app import editor, export_dialogs
     from retlens.app import scene as scmod
+    from retlens.io.bvh import load_bvh
     from retlens.synthetic import walking_bvh_text
 
     user = tmp_path / "user"
@@ -1104,6 +1105,37 @@ def test_trimming_the_dataset_one_motion_after_another(tmp_path, monkeypatch):
         assert b in sc.items and not win.a_trim_next.isEnabled() and ds.trim_item() is None
         ds.trim_btn.setChecked(True)  # everything recorded: nothing opens
         assert ds._trim_file is None and "기록 2/2" in ds.trim_info.text()
+
+        # 트리밍한 파일 저장: both motions' own files cut to the records, beside the folder; the originals as they were
+        before = {p: open(p, "rb").read() for p in (a.source, b.source)}
+        made, said = [], []
+
+        def save_it(dlg):
+            made.append(dlg)
+            return QDialog.Accepted
+
+        monkeypatch.setattr(export_dialogs.TrimExportDialog, "exec", save_it)
+        monkeypatch.setattr(export_dialogs, "report", lambda *args, **kw: said.append(args))
+        assert ds.trim_save.isEnabled()
+        ds.trim_save.click()
+        assert ds._running and not ds.trim_save.isEnabled()
+        wait(lambda: said and not ds._running, "the trimmed files saved")
+        out = str(tmp_path / "trimmed_export")
+        assert made[0].folder.path() == out and said[0][1] == "트리밍한 파일 저장" and ds.trim_save.isEnabled()
+        for it, r in ((a, rec), (b, trims.read(table)[trims.key(b.source)])):
+            cut = load_bvh(os.path.join(out, "shoot", "actor_a", os.path.basename(it.source)))
+            assert abs(cut.duration - (r["end_s"] - r["start_s"])) < 0.05
+        assert not [f for _d, _s, fs in os.walk(out) for f in fs if f.endswith(".npz")]  # the person's files only
+        assert before == {p: open(p, "rb").read() for p in before}
+        # 데이터셋 내보내기 knows the records too
+        monkeypatch.setattr(export_dialogs.DatasetExportDialog, "exec",
+                            lambda dlg: (made.append(dlg), QDialog.Rejected)[1])
+        ds.export()
+        assert made[1].values()[1].trims == trims.ranges(trims.read(table)) and not ds._running
+        # nothing recorded: said, no dialog
+        os.remove(table)
+        ds.export_trimmed()
+        assert len(made) == 2 and not ds._running and not ds.trim_save.isEnabled()
     finally:
         if win is not None:
             win.hide()

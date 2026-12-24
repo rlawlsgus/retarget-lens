@@ -195,12 +195,21 @@ class Batch:
 
         if o["physics"]:
             o["physics"] = physics_ids()
+        from .data_quality import VERSION as QUALITY
+        from .quality_opt import VERSION as OPT
+        from .retarget import CORRECTIONS_VERSION
+
+        # the measure and the corrections a row was made with: put in the key only after they change from the
+        # versions rows were first cached with (QUALITY 1, CORRECTIONS 2, OPT 1), so the rows made so far stay valid
+        if QUALITY != 1:
+            o["quality"] = QUALITY
+        if not auto and CORRECTIONS_VERSION != 2 and (o.get("foot_flat") or o.get("swing_clearance_cm")
+                                                       or o.get("self_collision")):
+            o["corrections"] = CORRECTIONS_VERSION
+        if not auto and OPT != 1 and o.get("optimize"):
+            o["optimize_version"] = OPT
         if auto:  # the pick, not the corrections, makes the motion: the pick's rules and measure in the key
             from .correction_effect import PICK_VERSION
-            from .data_quality import VERSION as QUALITY
-            from .retarget import CORRECTIONS_VERSION
-
-            from .quality_opt import VERSION as OPT
 
             for k in ("foot_flat", "swing_clearance_cm", "self_collision", "optimize"):
                 o.pop(k, None)
@@ -425,16 +434,19 @@ class Batch:
     def labels(self, path: str, item):
         """(labels, "file" | "auto" | None): the label file next to the motion, else 자동 라벨 by the options'
         rule file (a human skeleton only)."""
+        return self.labels_for(path, item.human, item.robot.fps, item.robot.duration, item.info.get("solved_motion"))
+
+    def labels_for(self, path: str, human, fps: float, duration: float, solved: str | None = None):
+        """labels() of a file by its human motion (None: a robot's), without a robot."""
         from . import motion_labels
 
-        solved = item.info.get("solved_motion")
-        lab = motion_labels.load_for(path, item.robot.fps, item.robot.duration, also=[solved] if solved else ())
+        lab = motion_labels.load_for(path, fps, duration, also=[solved] if solved else ())
         if lab is not None and not lab.error:
             return lab, "file"
-        if self.opts.rules and item.human is not None and item.human.kind == "skeleton":
+        if self.opts.rules and human is not None and human.kind == "skeleton":
             from . import autolabel
 
-            lab = autolabel.label_motion(item.human, self.opts.rules, item.robot.duration)
+            lab = autolabel.label_motion(human, self.opts.rules, duration)
             if not lab.error:
                 return lab, "auto"
         return None, None
@@ -721,12 +733,18 @@ def export_origin(path: str) -> dict | None:
             j = json.load(f)
     except (OSError, ValueError):
         return None
-    from .compare import human_format
+    from .compare import human_format, npz_keys
 
     src = j.get("source") if isinstance(j, dict) and j.get("retlens") else None
     if isinstance(src, str) and src and not os.path.isabs(src):
         src = os.path.join(os.path.dirname(os.path.abspath(js)), src)
-    if not isinstance(src, str) or not src or not os.path.isfile(src) or human_format(src) is None:
+    if not isinstance(src, str) or not src or not os.path.isfile(src):
+        return None
+    try:  # a person part RetLens cut (AMASS npz, its JSON names its source too) is a human motion of its own; a
+        # robot saved from a C3D (source: the .c3d, its robot came from the solve) is measured as it was saved
+        if "dof_pos" not in npz_keys(path) or human_format(src) is None:
+            return None
+    except (OSError, ValueError):
         return None
     try:
         t0, t1 = float(j["source_start_s"]), float(j["source_end_s"])

@@ -46,12 +46,17 @@ def object_motion(objs, oc):
     return np.array(fixed, dtype=bool), np.array(moving, dtype=bool).reshape(len(objs), T)
 
 
-def measure(d, cfg, seq=""):
-    """거리·속력 신호 dict."""
+def measure(d, cfg, seq="", hands_only=False):
+    """거리·속력 신호 dict. hands_only: 물체 상태(object_state)가 읽는 것만 잰다 (두 손의 거리·속력과 물체 low;
+    다른 부위는 NaN, 물체끼리의 pair·on은 없음). 물체가 많을 때 몇 배 빠르다."""
     objs, bones, floor = load_parts(d, cfg)
     fixed, moving = object_motion(objs, cfg["object"])
-    D = ct.part_distances(bones, objs, floor, cfg)
-    pair, on, low = ct.object_distances(objs, fixed, floor, cfg) if objs else (np.zeros((0, 0, bones.T)),) * 3
-    return {"seq": seq, "ids": np.array([o.id for o in objs]), "fixed": fixed, "moving": moving, "floor": np.float32(floor),
-            "dist": D["dist"], "rel": D["rel"], "objv": D["objv"], "floor_h": D["floor_h"], "floor_v": D["floor_v"],
-            "pair": pair.astype(np.float32), "on": on, "low": low.astype(np.float32)}
+    D = ct.part_distances(bones, objs, floor, cfg, only=(0, 1) if hands_only else None)
+    pair, on, low = ct.object_distances(objs, fixed, floor, cfg, pairs=not hands_only) if objs else \
+        (np.zeros((0, 0, bones.T)),) * 3
+    out = {"seq": seq, "ids": np.array([o.id for o in objs]), "fixed": fixed, "moving": moving,
+           "floor": np.float32(floor), "dist": D["dist"], "rel": D["rel"], "objv": D["objv"], "floor_h": D["floor_h"],
+           "floor_v": D["floor_v"], "low": low.astype(np.float32)}
+    if pair is not None:
+        out.update(pair=pair.astype(np.float32), on=on)
+    return out

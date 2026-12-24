@@ -85,29 +85,31 @@ PHYS_TIP = ("물리 모드의 균형 제어(MuJoCo)로 시뮬레이션한 결과
 
 class FormatRow(QWidget):
     """Format check boxes: the robot formats (dataset.FORMATS), with human 사람 모션 (HUMAN_FORMAT), with physics
-    물리 값 (PHYS_FORMAT)."""
+    물리 값 (PHYS_FORMAT). prefix: what the choice is remembered under; default: the boxes on at first."""
 
-    def __init__(self, store, parent=None, human: bool = False, physics: bool = False):
+    def __init__(self, store, parent=None, human: bool = False, physics: bool = False, prefix: str = "format_",
+                 default: tuple[str, ...] = ("npz",)):
         super().__init__(parent)
+        self.prefix = prefix
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self.boxes = {}
         for fmt, text in dataset.FORMATS.items():
             b = QCheckBox(fmt)
             b.setToolTip(text)
-            b.setChecked(_get(store, f"format_{fmt}", fmt == "npz"))
+            b.setChecked(_get(store, prefix + fmt, fmt in default))
             lay.addWidget(b)
             self.boxes[fmt] = b
         if human:
             b = QCheckBox("사람 모션 (원본 형식)")
             b.setToolTip(HUMAN_TIP)
-            b.setChecked(_get(store, f"format_{HUMAN_FORMAT}", False))
+            b.setChecked(_get(store, prefix + HUMAN_FORMAT, HUMAN_FORMAT in default))
             lay.addWidget(b)
             self.boxes[HUMAN_FORMAT] = b
         if physics:
             b = QCheckBox("물리 값 (_sim.npz)")
             b.setToolTip(PHYS_TIP)
-            b.setChecked(_get(store, f"format_{PHYS_FORMAT}", False))
+            b.setChecked(_get(store, prefix + PHYS_FORMAT, PHYS_FORMAT in default))
             lay.addWidget(b)
             self.boxes[PHYS_FORMAT] = b
         lay.addStretch(1)
@@ -117,7 +119,7 @@ class FormatRow(QWidget):
 
     def save(self, store) -> None:
         for f, b in self.boxes.items():
-            _put(store, f"format_{f}", b.isChecked())
+            _put(store, self.prefix + f, b.isChecked())
 
 
 class CutBox(QGroupBox):
@@ -198,11 +200,12 @@ def _buttons(dlg: QDialog, ok_text: str) -> QDialogButtonBox:
 
 
 class DatasetExportDialog(QDialog):
-    """데이터셋 내보내기: the 데이터셋 tab's folders, with its 리타게팅 corrections, physics and 자동 라벨."""
+    """데이터셋 내보내기: the 데이터셋 tab's folders, with its 리타게팅 corrections, physics and 자동 라벨. trims: the
+    트리밍 records of its motions ({file key: (start_s, end_s)})."""
 
-    def __init__(self, parent, store, files: int, physics: bool, start: str):
+    def __init__(self, parent, store, files: int, physics: bool, start: str, trims: dict | None = None):
         super().__init__(parent)
-        self.store = store
+        self.store, self.trims = store, dict(trims or {})
         self.setWindowTitle("데이터셋 내보내기")
         lay = QVBoxLayout(self)
         intro = QLabel(f"폴더의 모션 {files}개를 리타게팅 메뉴의 보정으로 리타게팅하고 재서(일괄 처리, 계산해 둔 것은 바로), "
@@ -230,12 +233,21 @@ class DatasetExportDialog(QDialog):
         self.no_falls.setToolTip("물리 (MuJoCo 보조 힘)를 켠 경우. 넘어짐을 잘라 내면 모션은 넣고 그 앞뒤만 뺍니다"
                                  if physics else "데이터셋 탭에서 물리 (MuJoCo 보조 힘)를 켜면 씁니다")
         form.addRow("", self.no_falls)
+        n = len(self.trims)
+        self.trimmed = QCheckBox("트리밍 기록대로 자르기" + (f" (모션 {files}개 중 {n}개 기록됨)" if n else ""))
+        self.trimmed.setEnabled(bool(n))
+        self.trimmed.setChecked(bool(n) and _get(store, "trimmed", True))
+        self.trimmed.setToolTip("기록한 모션은 남길 구간만 넣고 QC도 그 구간으로 판정합니다. 기록이 없는 모션은 전체를 넣습니다"
+                                if n else "데이터셋 탭의 트리밍으로 구간을 기록하면 씁니다")
+        form.addRow("", self.trimmed)
         lay.addLayout(form)
         note = "넘어지기 1초 전부터 0.25초 뒤까지를 뺍니다" if physics else "데이터셋 탭에서 물리 (MuJoCo 보조 힘)를 켜면 씁니다"
         self.cut = CutBox(store, physics, note, self)
         lay.addWidget(self.cut)
         form2 = QFormLayout()
-        self.formats = FormatRow(store, self, physics=True)
+        self.formats = FormatRow(store, self, human=True, physics=True, prefix="dataset_format_",
+                                 default=tuple(f for f in (*dataset.FORMATS, PHYS_FORMAT)  # as chosen before 0.16.2
+                                               if _get(store, f"format_{f}", f == "npz")))
         form2.addRow("형식", self.formats)
         self.labels = QCheckBox("라벨 함께 (<이름>.labels.csv)")
         self.labels.setChecked(_get(store, "labels", True))
@@ -247,14 +259,17 @@ class DatasetExportDialog(QDialog):
         if not self.folder.path():
             QMessageBox.warning(self, "데이터셋 내보내기", "내보낼 폴더를 고르세요.")
             return
-        if not [f for f in self.formats.value() if f in dataset.FORMATS]:
-            QMessageBox.warning(self, "데이터셋 내보내기", "로봇 모션 형식(npz, csv, pkl)을 하나 이상 고르세요. 물리 값은 "
-                                "그 옆에 함께 씁니다.")
+        if not [f for f in self.formats.value() if f in dataset.FORMATS] \
+                and self.formats.value() != (HUMAN_FORMAT,):
+            QMessageBox.warning(self, "데이터셋 내보내기", "로봇 모션 형식(npz, csv, pkl)이나 사람 모션을 하나 이상 고르세요. "
+                                "물리 값은 로봇 모션 옆에 함께 씁니다.")
             return
         for key, v in (("folder", self.folder.path()), ("qc", self.qc.currentData()),
                        ("min_score", float(self.min_score.value())), ("no_falls", self.no_falls.isChecked()),
                        ("labels", self.labels.isChecked())):
             _put(self.store, key, v)
+        if self.trims:  # the choice stays for when there are records
+            _put(self.store, "trimmed", self.trimmed.isChecked())
         self.cut.save(self.store)
         self.formats.save(self.store)
         super().accept()
@@ -263,7 +278,53 @@ class DatasetExportDialog(QDialog):
         return self.folder.path(), dataset.ExportOptions(
             qc=self.qc.currentData(), min_score=float(self.min_score.value()) or None,
             allow_falls=not (self.no_falls.isChecked() and self.no_falls.isEnabled()), cut=self.cut.value(),
-            formats=self.formats.value(), labels=self.labels.isChecked())
+            formats=self.formats.value(), labels=self.labels.isChecked(),
+            trims=self.trims if self.trimmed.isChecked() else None)
+
+
+class TrimExportDialog(QDialog):
+    """트리밍한 파일 저장: every motion with a 트리밍 record (trims: {file key: (start_s, end_s)}) as its recorded stretch
+    only, in new files; no motion is judged or left out."""
+
+    def __init__(self, parent, store, files: int, trims: dict, start: str):
+        super().__init__(parent)
+        self.store, self.trims = store, dict(trims)
+        self.setWindowTitle("트리밍한 파일 저장")
+        lay = QVBoxLayout(self)
+        n = len(self.trims)
+        intro = QLabel(f"트리밍을 기록한 모션 {n}개를 남길 구간만 잘라 새 파일로 저장합니다. 이름과 폴더 구조는 원본과 같고, "
+                       "원본 파일은 바꾸지 않습니다." + (f" 기록이 없는 {files - n}개는 저장하지 않습니다." if files > n else ""))
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        form = QFormLayout()
+        self.folder = FolderRow(start, "저장할 폴더", self)
+        form.addRow("저장할 폴더", self.folder)
+        self.formats = FormatRow(store, self, human=True, prefix="trim_format_", default=(HUMAN_FORMAT,))
+        for f in dataset.FORMATS:
+            self.formats.boxes[f].setToolTip(f"로봇 모션 {dataset.FORMATS[f]}: 리타게팅 메뉴의 보정(또는 데이터셋 탭의 모션마다 "
+                                             "추천 보정)으로 리타게팅한 로봇을 같은 구간만 저장합니다")
+        form.addRow("형식", self.formats)
+        self.labels = QCheckBox("라벨 함께 (<이름>.labels.csv, 잘린 시작이 0초)")
+        self.labels.setChecked(_get(store, "labels", True))
+        form.addRow("", self.labels)
+        lay.addLayout(form)
+        lay.addWidget(_buttons(self, "저장"))
+
+    def accept(self) -> None:
+        if not self.folder.path():
+            QMessageBox.warning(self, self.windowTitle(), "저장할 폴더를 고르세요.")
+            return
+        if not self.formats.value():
+            QMessageBox.warning(self, self.windowTitle(), "형식을 하나 이상 고르세요.")
+            return
+        _put(self.store, "labels", self.labels.isChecked())
+        self.formats.save(self.store)
+        super().accept()
+
+    def values(self) -> tuple[str, dataset.ExportOptions]:
+        return self.folder.path(), dataset.ExportOptions(
+            qc="FAIL", allow_falls=True, formats=self.formats.value(), labels=self.labels.isChecked(),
+            trims=self.trims, only_trimmed=True)
 
 
 class MotionExportDialog(QDialog):
@@ -618,6 +679,10 @@ def manifest_text(m: dict) -> str:
     """'조각 7개 · 39.5초 (원본 40.1초 중) · 잘라 낸 0.5초 · 뺀 모션 1개 (QC FAIL 1)' of an export's manifest."""
     t = m["totals"]
     parts = [f"모션 {t['exported_motions']}개 → 파일 {t['clips']}개 · {t['seconds'] / 60:.1f}분"]
+    if t.get("trimmed_motions"):
+        parts.append(f"트리밍한 모션 {t['trimmed_motions']}개 (앞뒤 {t['trimmed_seconds'] / 60:.1f}분 뺌)")
+    if t.get("human_missing"):
+        parts.append(f"사람 모션을 쓰지 못한 파일 {t['human_missing']}개 (이유: manifest.json의 human_note)")
     if t["cut_seconds"] or t["short_seconds"]:
         parts.append(f"잘라 낸 {t['cut_seconds']:.1f}초, 짧아서 버린 {t['short_seconds']:.1f}초")
     if t["excluded"]:

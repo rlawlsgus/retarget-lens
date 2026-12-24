@@ -226,5 +226,18 @@ def test_a_saved_part_is_measured_as_its_source(session, tmp_path):
     j["source"] = full.robot.source
     js.write_text(json.dumps(j), encoding="utf-8")
     assert batch.export_origin(npz) is None
+    # a person's piece RetLens cut (an AMASS npz; its json names its source too): a human motion of its own
+    import numpy as np
+
+    person = out / "walk_piece_stageii.npz"
+    np.savez(person, poses=np.zeros((2, 165)), trans=np.zeros((2, 3)))
+    (out / "walk_piece_stageii.json").write_text(json.dumps({**j, "source": walk}), encoding="utf-8")
+    assert batch.export_origin(str(person)) is None
+    # a robot saved from a C3D (its robot came from the solve): measured as it was saved, no error
+    c3d = out / "walk_markers.c3d"
+    c3d.write_bytes(b"")
+    js.write_text(json.dumps({**j, "source": str(c3d)}), encoding="utf-8")
+    assert batch.export_origin(npz) is None
+    js.write_text(json.dumps(j), encoding="utf-8")
     row = b.process(npz)  # the json is in the key: a new row
     assert not row["cached"] and row["retarget_score"] is None

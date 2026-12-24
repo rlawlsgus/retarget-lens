@@ -27,7 +27,12 @@ Formats (FORMATS): npz (RetLens's robot motion, RobotMotion.save_npz), csv (x y 
 the robot's order, no header: the Unitree / LAFAN1 retarget layout, at 30 fps as such files are read) and pkl (GMR's,
 root_rot xyzw). Beside one of them, physics (SIM_FORMAT) writes each clip's part of its MuJoCo harness run as
 <name>_sim.npz + _sim.json (retlens.sim_export: the simulated pose, the 50 Hz signals, where it is not realistic);
-the cut kind "unreal" (with physics on) takes out that not realistic time.
+the cut kind "unreal" (with physics on) takes out that not realistic time. human (HUMAN_FORMAT) writes the person's
+own file of each clip too, in its own format (retlens.human_export: BVH, FBX with its take's prop files, AMASS npz),
+cut on the same frames under the same name; alone and with nothing to judge the motions by, nothing is retargeted.
+
+With ExportOptions.trims (the 트리밍 records, retlens.trims) a recorded motion is its recorded stretch only, judged by
+that stretch, under its own name (트리밍한 파일 저장: only_trimmed, every QC let in).
 
 An export never reads or writes over its sources: <out> may not be a motion's own folder, and the files an earlier
 export into <out> wrote (or, with <out> below an input folder, anything in <out>) are not read as motions.
@@ -40,6 +45,7 @@ import hashlib
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from typing import Callable
 
@@ -55,6 +61,8 @@ FORMATS = {"npz": "RetLens npz", "csv": "csv (x y z qx qy qz qw + 관절각, 머
 # 데이터셋 내보내기 only, beside a robot format: each clip's MuJoCo harness result cut the same way (retlens.sim_export)
 SIM_FORMAT = {"physics": "물리 값 <이름>_sim.npz: MuJoCo 보조 힘 시뮬레이션의 자세와 50 Hz 관절 속도·토크, IMU, 발 반력, "
                          "보조 힘, realistic (+ _sim.json)"}
+# the person's own motion cut the same way, beside the robot files or alone (retlens.human_export)
+HUMAN_FORMAT = {"human": "사람 모션, 원본 형식 그대로: BVH, FBX(소품 FBX <이름>_Prop.fbx 함께), AMASS npz"}
 # retlens.problems kinds cut by default: a foot under the floor and C3D marker gaps. Not self-collision: brief hand-
 # to-hip touches would cut a walk into pieces too short to keep (자기 관통 보정 fixes those instead); not slip, swing
 # foot or a joint resting at its limit, which a usable motion has here and there.
@@ -62,6 +70,7 @@ CUT_KINDS = ("penetration", "marker_gap")
 QC_RANK = {"PASS": 0, "WARN": 1, "FAIL": 2}
 TAKE_ORDER = (".bvh", ".fbx", ".npz", ".csv", ".pkl", ".c3d")  # one file per take and folder: the first of these
 CUT_NAMES = {"qc": "QC 못 쓰는 프레임", "fall": "물리 넘어짐", "range": "범위 밖"}  # + retlens.problems.KINDS
+HUMAN_WORKERS = max(1, min(4, (os.cpu_count() or 1) // 4))  # 사람 모션 only: files cut side by side (a Blender run each)
 
 
 @dataclass
@@ -94,10 +103,12 @@ class ExportOptions:
     formats: tuple[str, ...] = ("npz",)
     labels: bool = True  # each motion's labels as <name>.labels.csv
     range_s: tuple[float, float] | None = None  # one motion: only this time range of it (seconds)
+    trims: dict | None = None  # 트리밍 records {retlens.trims.key(file): (start_s, end_s)}: only that stretch of those
+    only_trimmed: bool = False  # the motions without a record are left out
 
 
 # ------------------------------------------------------------------ cutting
-FRAME_EPS = 1e-3  # of a frame: a time this close to a frame is on it (cut_mask)
+FRAME_EPS = 1e-2  # of a frame: a time this close to a frame is on it (cut_mask; 1e-3 was less than a 4-decimal time's error)
 
 
 def cut_mask(frames: int, fps: float, spans: list[tuple[float, float, str]], pad_s: float = 0.0) -> np.ndarray:
@@ -105,8 +116,9 @@ def cut_mask(frames: int, fps: float, spans: list[tuple[float, float, str]], pad
     holds the frames from start to before end (retlens.problems), so a frame is cut when start <= t < end."""
     m = np.zeros(frames, dtype=bool)
     for a, b, _k in spans:  # a time on a frame stays on it: times are kept rounded (to 6 decimals: 3e-5 of a frame
-        # at 30 fps), so within FRAME_EPS of a frame is that frame (1e-6 lost a frame at about 2 edges in 3)
-        i0 = max(0, int(np.floor((a - pad_s) * fps + FRAME_EPS)))
+        # at 30 fps; a table written with 4: up to 6e-3 at 120 fps), so within FRAME_EPS of a frame is that frame (1e-6
+        # lost a frame at about 2 edges in 3); a start between frames takes the frame after it (floor took the one before)
+        i0 = max(0, int(np.ceil((a - pad_s) * fps - FRAME_EPS)))
         i1 = min(frames, int(np.ceil((b + pad_s) * fps - FRAME_EPS)))
         if i1 > i0:
             m[i0:i1] = True
@@ -186,14 +198,17 @@ def slice_motion(m, i0: int, i1: int):
                        source=m.source, meta=meta)
 
 
-def slice_labels(lab, start: float, end: float, path: str = ""):
-    """The segments of labels inside [start, end), cut at its ends and moved to start at 0."""
+def slice_labels(lab, start: float, end: float, path: str = "", fps: float = 0.0):
+    """The segments of labels inside [start, end), cut at its ends and moved to start at 0. With the part's fps, a
+    piece shorter than half a frame is left out: a neighbour's edge that only touches the part (the label's times and
+    the file's frame times differ by about 1e-6 s, e.g. a BVH's Frame Time of 0.00833333 for 120 fps)."""
     from .motion_labels import MotionLabels, Segment
 
+    least = 0.5 / fps if fps > 0 else 1e-6
     segs = []
     for s in lab.segments if lab is not None else []:
         a, b = max(s.start, start), min(s.end, end)
-        if b - a > 1e-6:
+        if b - a > least:
             segs.append(Segment(s.label, a - start, b - start, s.track, s.name, s.note, s.color))
     return MotionLabels(path=path, segments=segs)
 
@@ -459,7 +474,7 @@ def export_motion(robot, out_dir: str, stem: str, *, labels=None, cut: CutOption
         if "csv" in formats:  # its own rate and length (a 50 fps motion's csv is at 30)
             entry["csv_fps"], entry["csv_frames"] = CSV_FPS, len(at_fps(part, CSV_FPS)[0])
         if labels is not None:
-            lab = slice_labels(labels, i0 / fps, i1 / fps, base + ".labels.csv")
+            lab = slice_labels(labels, i0 / fps, i1 / fps, base + ".labels.csv", fps)
             if lab.segments:
                 entry["labels"] = save_csv(lab, base + ".labels.csv")
                 entry["label_seconds"] = label_seconds(lab)
@@ -492,6 +507,19 @@ def _json_default(o):
 
 
 # ------------------------------------------------------------------ many motions
+class _LeftOut(ValueError):
+    """This motion is not one to write (its text is the manifest's reason), not an error."""
+
+
+def _remove(paths) -> None:
+    for p in paths:
+        if p and os.path.isfile(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 class Exporter:
     """데이터셋 내보내기: the motions of folders through retlens.batch, the ones that pass written into <out>."""
 
@@ -504,25 +532,47 @@ class Exporter:
         self.out = os.path.abspath(out)
         self.batch = runner or Batch(batch_opts, log=log)
         self.log = log or (lambda *_: None)
-        bad = [f for f in self.opts.formats if f not in FORMATS and f not in SIM_FORMAT]
-        if bad or not [f for f in self.opts.formats if f in FORMATS]:
-            raise ValueError(f"형식은 {', '.join(FORMATS)} 중에서 하나 이상 고릅니다(physics는 그 옆에 더함): "
-                             f"{', '.join(bad or self.opts.formats) or '없음'}")
+        o, known = self.opts, {**FORMATS, **SIM_FORMAT, **HUMAN_FORMAT}
+        bad = [f for f in o.formats if f not in known]
+        robot = [f for f in o.formats if f in FORMATS]
+        if bad or not (robot or tuple(o.formats) == tuple(HUMAN_FORMAT)):
+            raise ValueError(f"형식은 {', '.join((*FORMATS, *HUMAN_FORMAT))} 중에서 하나 이상 고릅니다(physics는 로봇 형식 옆에 "
+                             f"더함): {', '.join(bad or o.formats) or '없음'}")
+        if o.trims is not None and o.range_s is not None:
+            raise ValueError("트리밍 기록과 시간 범위는 함께 쓰지 않습니다")
+        # 사람 모션 alone with nothing to judge it by: the files are cut as they are, nothing retargeted
+        self.human_only = (not robot and o.qc == "FAIL" and o.min_score is None and o.cut is None
+                           and (o.allow_falls or not batch_opts.physics))
         if self.opts.qc not in QC_RANK:
             raise ValueError(f"QC 기준은 PASS, WARN, FAIL 중 하나입니다: {self.opts.qc}")
 
-    def _reject(self, row: dict) -> str | None:
-        """Why a motion's row keeps it out (None: it goes on)."""
+    def _range(self, path: str) -> tuple[float, float] | None:
+        """The stretch of this file to write: its 트리밍 record, else ExportOptions.range_s (None: all of it)."""
+        if self.opts.trims is None:
+            return self.opts.range_s
+        return self._trim(path)
+
+    def _trim(self, path: str) -> tuple[float, float] | None:
+        from .trims import key
+
+        r = (self.opts.trims or {}).get(key(path))
+        return (float(r[0]), float(r[1])) if r is not None else None
+
+    def _reject(self, row: dict, rng=None) -> str | None:
+        """Why a motion's row keeps it out (None: it goes on). rng: only this stretch of it is written."""
         o = self.opts
         if row.get("error"):
             return f"읽지 못함: {row['error']}"
         if o.min_score is not None and (row.get("retarget_score") is not None) and row["retarget_score"] < o.min_score:
             return f"리타게팅 점수 {row['retarget_score']:.0f} < {o.min_score:g}"
-        if o.cut is None and o.range_s is None and QC_RANK.get(row.get("qc"), 2) > QC_RANK[o.qc]:  # else: per piece
+        if o.cut is None and rng is None and QC_RANK.get(row.get("qc"), 2) > QC_RANK[o.qc]:  # else: per piece
             return f"QC {row.get('qc')}" + (f" ({row['qc_notes']})" if row.get("qc_notes") else "")
         cut_falls = o.cut is not None and o.cut.falls
-        if row.get("phys_falls") and not o.allow_falls and not cut_falls:
-            return f"물리 넘어짐 {row['phys_falls']}회"
+        falls, at = row.get("phys_falls"), row.get("phys_fall_times_s")
+        if falls and rng is not None and isinstance(at, list) and len(at) >= falls:
+            falls = sum(rng[0] <= t < rng[1] for t in at)  # those outside the stretch are not in it
+        if falls and not o.allow_falls and not cut_falls:
+            return f"물리 넘어짐 {falls}회"
         if row.get("phys_error") and not o.allow_falls:  # physics was asked for and could not say
             return f"물리 검사 실패: {row['phys_error']}"
         return None
@@ -571,17 +621,48 @@ class Exporter:
             raise ValueError(f"모션 파일이 없습니다: {', '.join(inputs)}")
         if o.range_s is not None and len(files) != 1:
             raise ValueError("시간 범위는 모션 하나에만 씁니다")
-        prof = load_robot(self.bopts.robot)
-        joints = prof.joint_names()
+        unrecorded = [f for f in files if self._trim(f) is None] if o.only_trimmed else []
+        if o.only_trimmed:
+            out_of = len(files)
+            files = [f for f in files if self._trim(f) is not None]
+            if not files:
+                raise ValueError(f"트리밍을 기록한 모션이 없습니다 (모션 {out_of}개)")
+        prof = None if self.human_only else load_robot(self.bopts.robot)
+        joints = prof.joint_names() if prof is not None else []
         os.makedirs(self.out, exist_ok=True)
         removed = clean_previous(self.out, keep=files + [p for f in files for p in candidates(f)])
         keep, same = pick_takes(files)
         takes = {f: [f] for f in keep}  # {the take's first file: its files, the rest in TAKE_ORDER}
         for f in sorted(same, key=take_rank):
             takes[same[f]].append(f)
+        if o.trims:  # the take's file with a record goes first (X.fbx recorded, X.bvh beside it not)
+            takes = {t[0]: t for t in (sorted(t, key=lambda f: self._trim(f) is None) for t in takes.values())}
         clips, excluded, stopped, t0, k = [], [], False, time.time(), 0
-        totals = {"source_s": 0.0, "cut_s": 0.0, "short_s": 0.0, "cut_by_kind": {}, "phys_errors": 0}
+        excluded += [{"source": os.path.abspath(f), "reason": "트리밍 기록 없음"} for f in unrecorded]
+        ahead, pool = {}, None  # {a take's first file: its cutting, under way or waiting}
+        if self.human_only and len(takes) > 1 and HUMAN_WORKERS > 1:
+            pool = ThreadPoolExecutor(HUMAN_WORKERS, thread_name_prefix="cut")
+        totals = {"source_s": 0.0, "cut_s": 0.0, "short_s": 0.0, "cut_by_kind": {}, "phys_errors": 0, "trimmed": 0,
+                  "trimmed_s": 0.0}
+
+        def human(f, result):
+            clips.extend(result[0]["pieces"])
+            totals["source_s"] += result[1]
+            self._count_trim(totals, f, result[1])
+
+        def finish_ahead():  # stopped: the ones not begun are dropped, those under way are waited for and listed
+            late = [(f, job) for f, job in ahead.items() if not job.cancel()]
+            ahead.clear()
+            for f, job in late:
+                try:
+                    human(f, job.result())
+                except Exception:  # its files are gone (_export_human)
+                    pass
+
         try:
+            if pool is not None and not (cancel is not None and cancel()):
+                ahead.update((t[0], pool.submit(self._export_human, t[0], self._range(t[0]), to[t[0]]))
+                             for t in takes.values())
             for take in takes.values():
                 used = None  # (the take's file judged, whether it was written): the first that can be read
                 for f in take:
@@ -594,8 +675,14 @@ class Exporter:
                             excluded.append({"source": os.path.abspath(f), "reason": f"같은 촬영: "
                                              f"{os.path.basename(used[0])}" + ("로 내보냄" if used[1] else "을(를) 씀")})
                             continue
+                        rng = self._range(f)
+                        if self.human_only:
+                            job = ahead.pop(f, None)
+                            human(f, job.result() if job is not None else self._export_human(f, rng, to[f]))
+                            used = (f, True)
+                            continue
                         row = self.batch.process(f)
-                        why = self._reject(row)
+                        why = self._reject(row, rng)
                         if why:
                             excluded.append({"source": os.path.abspath(f), "reason": why})
                             if not row.get("error"):  # one that cannot be read: the take's next file is tried
@@ -619,10 +706,13 @@ class Exporter:
                             continue
                         clips += done["pieces"]
                         totals["source_s"] += item.robot.duration
+                        self._count_trim(totals, f, item.robot.duration)
                         totals["cut_s"] += done["cut_s"]
                         totals["short_s"] += done["short_s"]
                         for kind, s in done["by_kind"].items():
                             totals["cut_by_kind"][kind] = round(totals["cut_by_kind"].get(kind, 0.0) + s, 3)
+                    except _LeftOut as e:
+                        excluded.append({"source": os.path.abspath(f), "reason": str(e)})
                     except Exception as e:  # one bad motion never stops the export (the take's next file is tried)
                         excluded.append({"source": os.path.abspath(f), "reason": f"내보내기 실패: {type(e).__name__}: {e}"})
                     finally:
@@ -630,32 +720,121 @@ class Exporter:
                         if progress is not None:
                             progress(k, len(files), name)
                 if stopped:
+                    finish_ahead()
                     break
         except BaseException:  # Ctrl+C: the manifest of what was written, so the next export removes it
             try:
+                finish_ahead()
                 self._write_manifest(self._manifest(inputs, prof, clips, excluded, totals, True, removed, len(files),
                                                     time.time() - t0))
             except Exception:
                 pass
             raise
+        finally:
+            if pool is not None:
+                pool.shutdown(cancel_futures=True)
         manifest = self._manifest(inputs, prof, clips, excluded, totals, stopped, removed, len(files), time.time() - t0)
         self._write_manifest(manifest)
         return manifest
 
+    def _count_trim(self, totals: dict, path: str, duration: float) -> None:
+        r = self._trim(path)
+        if r is not None:
+            totals["trimmed"] += 1
+            totals["trimmed_s"] += max(0.0, duration - (min(r[1], duration) - max(r[0], 0.0)))
+
+    def _rel(self, p):
+        return os.path.relpath(p, self.out).replace("\\", "/") if p else None
+
+    def _session(self, folder: str) -> str:
+        s = self._rel(folder)
+        return "" if s == "." else s
+
+    def _export_human(self, path: str, rng, folder: str) -> tuple[dict, float]:
+        """사람 모션 only, nothing to judge it by: the person's own file (all of it, or rng of it) with its labels, no
+        retargeting. ({"pieces": [clip]}, the motion's length in seconds)."""
+        from . import human_export as hx
+        from .compare import find_take, human_format, load_skeleton
+
+        src = path
+        if path.lower().endswith(".c3d"):  # only markers: the person is its take's solved motion
+            src = find_take(path)
+            if src is None:
+                raise _LeftOut("C3D에는 마커만 있음 (같은 촬영의 BVH·FBX·AMASS가 없음)")
+        elif human_format(path) is None:
+            raise _LeftOut("사람 모션이 없는 로봇 모션 파일")
+        human = load_skeleton(src, smpl_model_dir=self.bopts.smpl_model_dir)
+        fps, n = human.fps, human.num_frames
+        parts = hx.parts_from(n, fps, rng)
+        if not parts:
+            raise _LeftOut("남길 구간에 프레임이 없음")
+        lab = self.batch.labels_for(path, human, fps, human.duration, src if src != path else None)[0] \
+            if self.opts.labels else None
+        sha, name = sha256(path), os.path.splitext(os.path.basename(path))[0]
+        if self.opts.trims is None:  # a range of it: named as a robot clip of that range
+            name = piece_name(name, round(parts[0][0] * fps), round(parts[0][1] * fps), n, fps)
+        before = {p for p in hx.planned_files(human, folder, [name], lab is not None) if os.path.exists(p)}
+        try:
+            res = hx.save_human(human, folder, [name], parts, labels=lab, info={
+                "source_sha256": sha, **({"trim_s": list(rng)} if self.opts.trims is not None and rng else {}),
+                **({"motion_file": os.path.abspath(path)} if src != path else {})})
+        except Exception:  # half of them written
+            _remove(p for p in hx.planned_files(human, folder, [name], lab is not None) if p not in before)
+            raise
+        for e in res["pieces"]:
+            e.update({"files": [self._rel(p) for p in e["files"]], "labels": self._rel(e.get("labels")),
+                      "info": self._rel(e["info"]), "source": os.path.abspath(path), "source_sha256": sha,
+                      "session": self._session(folder), "kind": "사람 모션",
+                      "file_warnings": "; ".join(human.meta.get("warnings") or []) or None,
+                      "objects": [ob.name for ob in human.objects or []]})
+            if self.opts.trims is not None and rng:
+                e["trim_s"] = list(rng)
+        return res, float(human.duration)
+
+    def _add_human(self, item, res: dict, folder: str, robot_formats) -> None:
+        """사람 모션 beside the clips written: the person's own file cut on the same frames, under the same name (one
+        json for both). A motion without a person it can write keeps its robot files, with human_note saying why; with
+        no robot file asked for, it is left out."""
+        from . import human_export as hx
+        from .compare import measured_human
+
+        human = measured_human(item)
+        why = hx.why_not(human)
+        if not why and hx.kind_of(human) == "amass" and "npz" in robot_formats:
+            why = "AMASS 사람 모션(npz)은 로봇 npz와 이름이 같아 함께 쓸 수 없음 (형식을 하나만 고르세요)"
+        if why:
+            if not robot_formats:
+                raise _LeftOut(why)
+            for e in res["pieces"]:
+                e["human_note"] = why
+            return
+        fps, names = item.robot.fps, [e["name"] for e in res["pieces"]]
+        parts = [(round(e["start_s"] * fps) / fps, round(e["end_s"] * fps) / fps) for e in res["pieces"]]
+        before = {p for p in hx.planned_files(human, folder, names) if os.path.exists(p)}
+        try:
+            done = hx.save_human(human, folder, names, parts, merge_json=True,
+                                 avoid=[f for e in res["pieces"] for f in e["files"]])
+        except Exception:
+            _remove(p for p in hx.planned_files(human, folder, names) if p not in before)  # half of them written
+            raise
+        for e, h in zip(res["pieces"], done["pieces"]):
+            e["files"] = e["files"] + h["files"]
+
     def _export_one(self, path: str, row: dict, item, lab, folder: str) -> dict:
-        o = self.opts
+        o, rng = self.opts, self._range(path)
+        trimmed = o.trims is not None and rng is not None
         stem = os.path.splitext(os.path.basename(path))[0]
         sha = sha256(path)
         # phys_error: the physics check failed (kept with allow_falls: not checked); file_warnings: what the file's
         # reader left out (a second person's skeleton in an FBX)
         said = {"phys_falls": row.get("phys_falls"), "phys_error": row.get("phys_error"),
                 "file_warnings": row.get("file_warnings")}
-        per_piece = o.cut is not None or o.range_s is not None  # the whole motion was judged by its row
+        per_piece = o.cut is not None or rng is not None  # the whole motion was judged by its row
         # the whole motion: its row's QC, the balance check too (measured on this robot motion: not again, seconds)
         whole = {} if per_piece or not row.get("qc") else {"qc": row["qc"], "qc_notes": row.get("qc_notes") or ""}
         info = {"retarget": item.retarget or None, "kind": item.kind, "source_sha256": sha,
                 "source_qc": row.get("qc"), "retarget_score": row.get("retarget_score"), **said,
-                **({"qc": whole["qc"]} if whole else {})}
+                **({"qc": whole["qc"]} if whole else {}), **({"trim_s": list(rng)} if trimmed else {})}
         fk, limits = self.batch._tools()
         problems = dict(row.get("problem_spans") or {})
         if row.get("phys_unreal_spans"):  # the MuJoCo harness check's: where a real robot could not do it
@@ -663,31 +842,37 @@ class Exporter:
         robot_formats = tuple(f for f in o.formats if f in FORMATS)
         res = export_motion(item.robot, folder, stem, labels=lab if o.labels else None, cut=o.cut,
                             qc_bad=row.get("qc_bad_spans") or [], problems=problems,
-                            falls=row.get("phys_fall_times_s") or [], range_s=o.range_s, formats=robot_formats,
+                            falls=row.get("phys_fall_times_s") or [], range_s=rng, formats=robot_formats,
                             info=info, limits=limits, qc=o.qc if per_piece else "FAIL", source=path,
-                            fk=fk if per_piece else None)
-        if "physics" in o.formats and res["pieces"]:  # 물리 값: each piece's part of the harness run
-            from . import sim_export
+                            fk=fk if per_piece else None, exact_name=trimmed)
+        try:
+            if "physics" in o.formats and res["pieces"]:  # 물리 값: each piece's part of the harness run
+                from . import sim_export
 
-            sim = self.batch.sim_file(item.robot)
-            done = sim_export.save_parts(sim, folder, [e["name"] for e in res["pieces"]],
-                                         [(e["start_s"], e["end_s"]) for e in res["pieces"]],
-                                         info={"motion_source": os.path.abspath(path), "source_sha256": sha},
-                                         avoid=[f for e in res["pieces"] for f in e["files"]])
-            for e, d in zip(res["pieces"], done):
-                e["files"] = e["files"] + d["files"]
-                e["physics"] = {"info": d["info"], "ticks": d["ticks"], "realistic_pct": d["realistic_pct"],
-                                "unreal_s": d["unreal_s"], "falls": d["falls"]}
-
-        def rel(p):
-            return os.path.relpath(p, self.out).replace("\\", "/") if p else None
-
-        session = os.path.relpath(folder, self.out).replace("\\", "/")
+                sim = self.batch.sim_file(item.robot)
+                done = sim_export.save_parts(sim, folder, [e["name"] for e in res["pieces"]],
+                                             [(e["start_s"], e["end_s"]) for e in res["pieces"]],
+                                             info={"motion_source": os.path.abspath(path), "source_sha256": sha},
+                                             avoid=[f for e in res["pieces"] for f in e["files"]])
+                for e, d in zip(res["pieces"], done):
+                    e["files"] = e["files"] + d["files"]
+                    e["physics"] = {"info": d["info"], "ticks": d["ticks"], "realistic_pct": d["realistic_pct"],
+                                    "unreal_s": d["unreal_s"], "falls": d["falls"]}
+            if "human" in o.formats and res["pieces"]:
+                self._add_human(item, res, folder, robot_formats)
+        except Exception:  # the motion is left out: the files written for it above go too (no manifest lists them, so
+            # a later export into this folder would never remove them)
+            _remove(p for e in res["pieces"]
+                    for p in {*e["files"], e.get("labels"), e.get("info"), (e.get("physics") or {}).get("info")})
+            raise
+        rel, session = self._rel, self._session(folder)
         for e in res["pieces"]:
+            if trimmed:
+                e["trim_s"] = list(rng)
             if e.get("physics"):
                 e["physics"] = {**e["physics"], "info": rel(e["physics"]["info"])}
             e.update({"files": [rel(p) for p in e["files"]], "labels": rel(e.get("labels")), "info": rel(e.get("info")),
-                      "source": os.path.abspath(path), "source_sha256": sha, "session": "" if session == "." else session,
+                      "source": os.path.abspath(path), "source_sha256": sha, "session": session,
                       "source_qc": row.get("qc"), "retarget_score": row.get("retarget_score"), **said, **whole,
                       "objects": row.get("object_names") or [], "kind": row.get("kind")})
         return res
@@ -704,21 +889,26 @@ class Exporter:
             "retlens_export": EXPORT_VERSION, "retlens": __version__,
             "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "stopped": stopped,
             "inputs": [os.path.abspath(p) for p in inputs],
-            "robot": prof.ident, "joint_names": prof.joint_names(),
+            "robot": prof.ident if prof is not None else None,  # None: 사람 모션 only, nothing retargeted
+            "joint_names": prof.joint_names() if prof is not None else [],
             "fps": rates[0] if len(rates) == 1 else rates or None,  # a list when the motions differ
             "csv_fps": CSV_FPS if "csv" in o.formats else None,  # the csv files' own rate, whatever the motions'
             "retarget": {"smooth_hz": b.smooth, "fps": b.fps, "foot_flat": b.foot_flat,
                          "swing_clearance_cm": b.swing_clearance_cm, "self_collision": b.self_collision,
-                         "optimize": b.optimize},
+                         "optimize": b.optimize} if prof is not None else None,
             "physics": b.physics, "label_rules": b.rules,
             "criteria": {"qc": o.qc, "min_score": o.min_score, "allow_falls": o.allow_falls},
             "cut": asdict(o.cut) if o.cut is not None else None,
             "cut_text": o.cut.describe() if o.cut is not None else None,
             "range_s": list(o.range_s) if o.range_s else None,
-            "formats": list(o.formats), "format_notes": {f: FORMATS.get(f) or SIM_FORMAT.get(f) for f in o.formats},
+            "trims": {"only_trimmed": o.only_trimmed} if o.trims is not None else None,  # each clip's: trim_s
+            "formats": list(o.formats), "format_notes": {f: {**FORMATS, **SIM_FORMAT, **HUMAN_FORMAT}.get(f)
+                                                         for f in o.formats},
             "totals": {"motions": n_files, "exported_motions": len({c["source"] for c in clips}), "clips": len(clips),
                        "seconds": round(out_s, 3), "source_seconds": round(totals["source_s"], 3),
                        "cut_seconds": round(totals["cut_s"], 3), "short_seconds": round(totals["short_s"], 3),
+                       "trimmed_motions": totals["trimmed"], "trimmed_seconds": round(totals["trimmed_s"], 3),
+                       "human_missing": sum(bool(c.get("human_note")) for c in clips),
                        "cut_by_kind": totals["cut_by_kind"], "excluded": len(excluded), "excluded_by_reason": reasons,
                        # motions let in although their physics check failed (allow_falls): their falls not checked
                        # (nor cut out); the clips written of them carry phys_error

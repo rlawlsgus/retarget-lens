@@ -4,12 +4,15 @@
 The rules (the ones the first shoots' units were cut by):
 - A unit is one carry: from reaching for an object to letting go of it after putting it down. Two objects carried
   at the same time (their carries overlap) make one unit. Pauses while holding, re-grips (hands off the object for
-  less than MERGE_GAP_S) and pushing the object after putting it down stay in the unit.
+  less than MERGE_GAP_S, or longer while it stays lifted) and pushing the object after putting it down stay in the
+  unit.
 - Two units meet in the free time between their carries (no hand on any object): at the moment the body moves least
   (joint speed averaged over STILL_SMOOTH_S) in the middle half of that time. The units cover the whole motion (or
   the span given: the part kept after trimming), so put back together they are the motion again.
-- Pushing, pulling and doors alone are not cut: the motion is one unit. Except going through a door again: a door
-  opening that starts with free hands after an earlier opening begins a new unit (one unit per pass).
+- Pushing, pulling, doors and drawers alone are not cut: the motion is one unit. Except going through a door again: a
+  door opening that starts with free hands after an earlier opening begins a new unit (one unit per pass). A door or
+  a drawer is never carried, even when the labeler calls its handling a carry: opening or closing a drawer stays in
+  the unit of the carry next to it (closing the drawer the object was just put in).
 - Hands per unit, from the hand-object surface distance (HAND_NEAR_M) while the object moves: 두 손, 오른손, 왼손,
   양손 따로 (two objects, one in each hand), 오른손→왼손 / 왼손→오른손 (handed over); HANDS_ID gives the short
   names used in unit file names.
@@ -24,7 +27,6 @@ import copy
 import warnings
 
 import numpy as np
-from scipy.ndimage import uniform_filter1d
 
 from .motion_labeler.util import FPS, fill_gaps, runs
 
@@ -58,7 +60,7 @@ def object_states(human) -> tuple[dict | None, np.ndarray, list[str]]:
         return None, pos, notes
     cfg = contact_cfg()
     d, dnotes = object_input(h, objs, pos, dims, floor)
-    res = obs.label_arrays(d, cs.measure(d, cfg), None, cfg)
+    res = obs.label_arrays(d, cs.measure(d, cfg, hands_only=True), None, cfg)
     return res, pos, notes + list(dnotes)
 
 
@@ -89,7 +91,7 @@ def units_from_states(res: dict | None, pos: np.ndarray, duration: float, span=N
     carries = [g for g in found if g["carry"]]
     others = [g for g in found if not g["carry"]]
     if carries:
-        groups = _groups(carries)
+        groups = _held_groups(res, _groups(carries))
         cuts = [_cut_between(groups[k], groups[k + 1], others, still, fps) for k in range(len(groups) - 1)]
         kind = "carry"
     else:
@@ -156,7 +158,7 @@ def _unit(a: float, b: float, label: str, kind: str, objects=(), hands: str = ""
         parts.append("물체 " + ", ".join(objects))
     if hands:
         parts.append(hands)
-    return {"start_s": round(float(a), 4), "end_s": round(float(b), 4), "label": label, "kind": kind,
+    return {"start_s": round(float(a), 6), "end_s": round(float(b), 6), "label": label, "kind": kind,
             "objects": list(objects), "hands": hands, "hands_id": HANDS_ID.get(hands, ""), "note": ", ".join(parts)}
 
 
@@ -177,11 +179,17 @@ def _interactions(res: dict, f0: int, f1: int, fps: float) -> list[dict]:
         for a, b in runs(m):
             kinds = {str(k) for k in lab[:, a:b][on[:, a:b]]}
             door = is_door(name)
-            carry = not door and ("운반" in kinds or any(o == name and a <= t < b for o, t in lifts))
+            carry = not door and not is_drawer(name) and ("운반" in kinds or any(o == name and a <= t < b
+                                                                                 for o, t in lifts))
             opens = [a + int(r[0]) for r in runs((lab[:, a:b] == "열기").any(axis=0) & on[:, a:b].any(axis=0))]
             out.append({"a": a, "b": b, "objects": {name}, "kinds": kinds, "carry": carry, "door": door,
                         "opens": opens})
     return sorted(out, key=lambda g: (g["a"], g["b"]))
+
+
+def is_drawer(name) -> bool:
+    """A drawer (its name says so): handled like a door, opened and closed in place, never carried."""
+    return "drawer" in str(name).lower()
 
 
 def _merge(gs: list[dict]) -> dict:
@@ -202,20 +210,41 @@ def _groups(carries: list[dict]) -> list[dict]:
     return [_merge(gs) for gs in out]
 
 
+def _held_groups(res: dict, groups: list[dict]) -> list[dict]:
+    """Carry groups in a row joined when an object of both stays lifted (들림) through the time between them: the
+    hands lost it for a moment (a hand off a handle) while it was still held up, a pause in one carry, not two."""
+    ids = [str(x) for x in res["ids"]]
+    out = groups[:1]
+    for g in groups[1:]:
+        a, b = out[-1]["b"], g["a"]
+        held = False
+        for o in out[-1]["objects"] & g["objects"]:
+            if o in ids and b > a:
+                st = np.asarray(res["object_state"][ids.index(o)][a:b], dtype=object)
+                held = held or bool(len(st) and (st == "들림").mean() >= 0.9)
+        if held:
+            out[-1] = _merge([out[-1], g])
+        else:
+            out.append(g)
+    return out
+
+
 def _passes(doors: list[dict], fps: float = FPS) -> list[dict]:
-    """Door handling split into passes: a door opening that starts a handling run, after an earlier opening, begins
-    the next pass (closing behind oneself stays in the pass)."""
+    """Door handling split into passes: a door opening that starts a handling run, after an earlier opening and once
+    the pass before it has ended, begins the next pass (closing behind oneself stays in the pass; two doors opened
+    together are one pass)."""
     out: list[list[dict]] = []
-    opened = False
+    opened, end = False, -1
     for g in sorted(doors, key=lambda g: g["a"]):
         starts_open = bool(g["opens"]) and g["opens"][0] - g["a"] <= int(round(MERGE_GAP_S * fps))
-        if out and opened and starts_open:
+        if out and opened and starts_open and g["a"] >= end:
             out.append([g])
         elif out:
             out[-1].append(g)
         else:
             out.append([g])
         opened = opened or bool(g["opens"])
+        end = max(end, g["b"])
     return [_merge(gs) for gs in out]
 
 
@@ -269,6 +298,8 @@ def _stillness(pos: np.ndarray, fps: float) -> np.ndarray:
         sp = np.nanmean(v, axis=1)
     sp = np.concatenate([sp[:1], sp])
     sp = np.where(np.isfinite(sp), sp, np.nanmax(sp) if np.isfinite(sp).any() else 0.0)
+    from scipy.ndimage import uniform_filter1d  # here: the window imports this module at start (0.7 s)
+
     return uniform_filter1d(sp, max(1, int(round(STILL_SMOOTH_S * fps))), mode="nearest")
 
 

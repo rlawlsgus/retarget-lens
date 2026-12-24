@@ -110,6 +110,10 @@ def test_parts_names_and_track_parts():
     assert hx.track_parts(_labels(), "unit", 30.0, 2.0) == [(0.5, 1.5, "go"), (1.5, 2.0, "back")]
     assert hx.track_parts(_labels(), "none", 30.0, 2.0) == [] and hx.track_parts(None, "unit", 30.0, 2.0) == []
     assert hx.frame_span(1.0, 2.0, 120.0, 10_000) == (120, 240)
+    for fps in (25.0, 29.97, 30.0, 59.94, 120.0):  # units meet at a time a frame is not exactly on
+        edges = [round(k * 1.0333333 + 0.0137, 6) for k in range(12)]
+        spans = [hx.frame_span(a, b, fps, 100_000) for a, b in zip(edges, edges[1:])]
+        assert all(s1[0] == s0[1] for s0, s1 in zip(spans, spans[1:])), (fps, spans)
     assert hx.prop_names("p", 2) == ["p_Prop.fbx", "p_Prop2.fbx"]
 
 

@@ -945,7 +945,8 @@ class Restore:
                 self.notes.append(f"{prof.name}의 모델 파일이 바뀐 뒤(또는 이전 버전 RetLens에서) 저장한 작업 세션일 수 "
                                   "있습니다. 지금 모델로 엽니다")
             elif other:
-                self.notes.append(f"다른 로봇({robot})으로 저장한 작업 세션입니다. 지금 로봇({prof.name})으로 엽니다")
+                shown = (ident or {}).get("name") or robot  # its name as the window shows robots, not the key
+                self.notes.append(f"다른 로봇({shown})으로 저장한 작업 세션입니다. 지금 로봇({prof.name})으로 엽니다")
             if self.mode == "replace":
                 clear(scene)
                 # a work session in place of the work: its history starts here (the closed work is not undone into

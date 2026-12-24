@@ -177,6 +177,11 @@ def file_warnings(item: Item) -> list[str]:
     return list(h.meta.get("warnings") or []) if h is not None else []
 
 
+def _dump_json(path: str, data: dict) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False, default=float)
+
+
 def human_format(path: str) -> str | None:
     """'tpose' / 'fbx' / 'lafan1' / 'smplx' for human motion files, None for robot motion files."""
     from .retarget import detect_format
@@ -270,10 +275,23 @@ def load_item(path: str, robot: str = "unitree_g1", smooth: float = 6.0, fps: fl
         return c, None, None
 
     def save(c: str, m, info: dict):
+        import tempfile
+
         os.makedirs(CACHE, exist_ok=True)
-        m.save_npz(c)
-        with open(c[:-4] + ".json", "w", encoding="utf-8") as f:
-            json.dump(info, f, indent=1, ensure_ascii=False, default=float)
+        # each file written under a name of its own and put in place whole: another load of the same file at the
+        # same time (the 데이터셋 tab's batch while the window opens it) never reads half of one
+        for ext, write in ((".npz", m.save_npz), (".json", lambda p: _dump_json(p, info))):
+            fd, tmp = tempfile.mkstemp(prefix=os.path.basename(c)[:-4] + ".", suffix=".tmp" + ext,
+                                       dir=os.path.dirname(c))
+            os.close(fd)
+            try:
+                write(tmp)
+                os.replace(tmp, c[:-4] + ext)
+            except PermissionError:  # the other load is reading its copy (the same result): that one stays
+                pass
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
         return load_motion(c)
 
     from .retarget import apply_corrections, retarget_file

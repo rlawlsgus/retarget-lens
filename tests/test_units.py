@@ -104,6 +104,11 @@ def test_doors_split_per_pass_and_the_hands_of_a_carry():
     out = units.units_from_states(res, pos, T / fps)
     assert out["kind"] == "door" and [u["label"] for u in out["units"]] == ["문 통과", "문 통과"]
     assert 130 / fps < out["units"][0]["end_s"] < 250 / fps
+    res = _states(T, [(1, "door_left", "열기", 30, 90), (0, "door_right", "열기", 31, 90),  # a double door: one pass
+                      (1, "door_left", "닫기", 120, 150), (0, "door_right", "닫기", 121, 150)],
+                  objects=("door_left", "door_right"))
+    out = units.units_from_states(res, pos, T / fps)
+    assert [u["label"] for u in out["units"]] == ["문 통과"], out
     T = 100
     near = np.full((2, 1, T), 0.3)
     near[1, 0, 10:60] = 0.02  # the right hand holds it first ...
@@ -113,6 +118,37 @@ def test_doors_split_per_pass_and_the_hands_of_a_carry():
                   lifts=[("box_a", 10)], states=st, dist=near)
     (u,) = units.units_from_states(res, np.zeros((T, 17, 3)), T / fps)["units"]
     assert u["hands"] == "오른손→왼손" and u["hands_id"] == "r2l"
+
+
+def test_a_drawer_is_never_carried_its_closing_stays_with_the_carry():
+    """Putting box_a into drawer_1 and closing it: one unit, even when the labeler calls moving the drawer a carry
+    (lifted, 운반); with no carry at all, drawer handling alone is one unit."""
+    T, fps = 300, 30.0
+    res = _states(T, [(1, "box_a", "운반", 30, 150), (1, "drawer_1", "운반", 170, 200)],
+                  objects=("box_a", "drawer_1"), lifts=[("box_a", 30), ("drawer_1", 170)])
+    out = units.units_from_states(res, np.zeros((T, 17, 3)), T / fps)
+    assert out["kind"] == "carry" and [u["label"] for u in out["units"]] == ["운반"], out
+    assert out["units"][0]["objects"] == ["box_a"]
+    res = _states(T, [(1, "drawer_1", "열기", 30, 60), (1, "drawer_1", "닫기", 200, 230)], objects=("drawer_1",),
+                  lifts=[("drawer_1", 30)])
+    out = units.units_from_states(res, np.zeros((T, 17, 3)), T / fps)
+    assert out["kind"] == "whole" and len(out["units"]) == 1
+    assert units.is_drawer("Drawer_2") and not units.is_drawer("box_a")
+
+
+def test_hands_off_a_still_lifted_object_do_not_split_its_carry():
+    """The hands lose box_a for 1 s mid-carry (a hand off a handle) while it stays lifted: one unit. Set down in
+    between (not lifted): two."""
+    T, fps = 300, 30.0
+    hands = [(1, "box_a", "운반", 30, 120), (1, "box_a", "운반", 150, 240)]
+    st = np.full((1, T), "받침", dtype=object)
+    st[0, 30:240] = "들림"
+    res = _states(T, hands, objects=("box_a",), lifts=[("box_a", 30)], states=st)
+    out = units.units_from_states(res, np.zeros((T, 17, 3)), T / fps)
+    assert [u["label"] for u in out["units"]] == ["운반"], out
+    st[0, 120:150] = "받침"
+    res = _states(T, hands, objects=("box_a",), lifts=[("box_a", 30), ("box_a", 150)], states=st)
+    assert len(units.units_from_states(res, np.zeros((T, 17, 3)), T / fps)["units"]) == 2
 
 
 def test_the_window_puts_units_on_a_track_and_splits_by_them():

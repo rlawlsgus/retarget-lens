@@ -5,7 +5,7 @@ r"""물체 상태 라벨: 물체의 자세와 모양으로 손마다 동작을 �
 | 운반 (hold)       | 물체가 받침에서 떨어짐             | 물체가 받침에 다시 닿음              |
 | 놓기 (place)      | 물체가 받침에 닿음                 | 손이 물체에서 떨어짐                 |
 | 밀고 끌기 (slide) | 손이 닿은 채 물체가 움직이기 시작  | 물체가 멈추거나 손이 떨어짐          |
-| 열기·닫기         | 손이 손잡이에 닿음                 | 손이 손잡이에서 떨어짐 (문 각도가 커지면 열기, 작아지면 닫기) |
+| 열기·닫기         | 손이 손잡이에 닿음                 | 손이 손잡이에서 떨어짐 (문 각도·서랍이 빠져나온 거리가 커지면 열기, 작아지면 닫기) |
 
 측정값과 문턱 (configs/motion_labeler/contact.yaml)
 - 손 ~ 물체 거리: 손 점(손바닥 중심 + 손가락 마디, 살 두께를 뺌) ~ 물체 표면 (RetLens가 읽은 메시나 모양 파일).
@@ -26,6 +26,8 @@ r"""물체 상태 라벨: 물체의 자세와 모양으로 손마다 동작을 �
   (받침 간격 문턱을 옮겨진 거리 문턱으로 다시 씀: 직접 정한 대응)
 - 문: 이름에 door가 든 물체(대소문자 무관). 문짝 자세의 수평 회전각이 커지면 열기, 작아지면 닫기.
   모션 첫 프레임 각도를 닫힌 각도로 봄 (직접 정한 가정)
+- 서랍: 이름에 drawer가 든 물체(대소문자 무관). 문처럼 다룸 (들림·놓임 없음): 첫 프레임 자리에서 수평으로 빠져나온
+  거리가 커지면 열기, 작아지면 닫기. 첫 프레임을 닫힌 자리로 봄 (직접 정한 가정)
 - 한 사람의 손만 본다: 다른 사람이 물체를 들고 있으면 받침 위인지가 덜 정확할 수 있음
 """
 
@@ -89,8 +91,71 @@ def is_door(name):
     return "door" in str(name).lower()
 
 
+def is_drawer(name):
+    return "drawer" in str(name).lower()
+
+
+def opening(name, pos, R):
+    """How far a door or drawer is open at each frame: the door's horizontal turn (rad), the drawer's horizontal way
+    along the line it slides on (m), from its most closed place. NaN where it was not tracked."""
+    if is_door(name):
+        yaw = door_yaw(R.astype(np.float64))
+        ok = np.isfinite(yaw)
+        return _from_closed(yaw - (yaw[ok][0] if ok.any() else 0.0), DOOR_BOTH_WAYS)
+    xy = pos[:, :2].astype(np.float64)
+    ok = np.isfinite(xy).all(1)
+    if not ok.any():
+        return np.full(len(xy), np.nan)
+    xy = xy - xy[ok][0]
+    far = xy[ok][int(np.argmax(np.linalg.norm(xy[ok], axis=1)))]
+    n = float(np.linalg.norm(far))
+    return _from_closed(xy @ (far / n), np.inf) if n > 0 else np.where(ok, 0.0, np.nan)
+
+
+def _from_closed(x, both_ways):
+    """x (signed, 0 at the first frame) as how far from the closed end: the end on the side it moves less to, so one
+    not quite closed at the first frame does not read as opened again when it is closed past there. A door that
+    swings more than both_ways to each side is closed at the first frame (both sides open it)."""
+    ok = np.isfinite(x)
+    if not ok.any():
+        return x
+    hi, lo = float(x[ok].max()), float(x[ok].min())
+    if min(hi, -lo) > both_ways:
+        return np.abs(x)
+    x = x if hi >= -lo else -x
+    return x - x[ok].min()
+
+
 def door_yaw(R):
     return np.unwrap(np.arctan2(R[:, 1, 0], R[:, 0, 0]))
+
+
+DOOR_TURN = 0.1  # rad (about 6°): a door that came back less than this in one grip was not opened and closed in it
+DOOR_BOTH_WAYS = 0.5  # rad (about 30°)
+TURN_BACK = 0.5  # of the way it went: a drawer pulled to its end springs back a few cm and stays open
+
+
+def open_close(op, turn):
+    """열기 / 닫기 for each frame of one grip, op = how far open (opening). Opened, then closed again without letting go
+    (or closed, then opened again): split where it turned back, each part by what it did; else what the grip did.
+    Both ways must be more than turn, and the shorter at least TURN_BACK of the longer (a nudge before closing, or a
+    drawer's spring back at its end, is not one)."""
+    out = np.empty(len(op), dtype=object)
+    idx = np.flatnonzero(np.isfinite(op))
+    v = op[idx]
+    hi, lo = int(np.argmax(v)), int(np.argmin(v))
+
+    def turned(k):
+        a, b = sorted((abs(v[k] - v[0]), abs(v[k] - v[-1])))
+        return a > turn and a >= TURN_BACK * b
+
+    if turned(hi):
+        out[:idx[hi]], out[idx[hi]:] = "열기", "닫기"
+    elif turned(lo):
+        out[:idx[lo]], out[idx[lo]:] = "닫기", "열기"
+    else:
+        out[:] = "열기" if v[-1] > v[0] else "닫기"
+    return out
 
 
 def _lifts(low, mov, h0, h1, la, lb, oc, mind):
@@ -179,16 +244,15 @@ def label_arrays(d, s, so, cfg):
         state[i, rest] = "받침"
         state[i, lost] = "끊김"
         cand = np.full((2, T), "", dtype=object)
-        if is_door(name):
-            yaw = door_yaw(d["obj_rot"][i].astype(np.float64))
-            ref = yaw[np.isfinite(yaw)][0] if np.isfinite(yaw).any() else 0.0
+        if is_door(name) or is_drawer(name):
+            op = opening(name, d["obj_pos"][i], d["obj_rot"][i])
             state[i, mov] = "움직임"
+            turn = DOOR_TURN if is_door(name) else oc["far"]
             for h in (0, 1):
                 for a, b in runs(touch[h, i]):
-                    if not mov[a:b].any():
+                    if not mov[a:b].any() or not np.isfinite(op[a:b]).any():
                         continue
-                    y0, y1 = abs(yaw[a] - ref), abs(yaw[min(b, T) - 1] - ref)
-                    cand[h, a:b] = "열기" if y1 > y0 else "닫기"
+                    cand[h, a:b] = open_close(op[a:b], turn)
         else:
             rr = runs(rest)
             gaps = [(rr[k][1] if k >= 0 else 0, rr[k + 1][0] if k + 1 < len(rr) else T) for k in range(-1, len(rr))]

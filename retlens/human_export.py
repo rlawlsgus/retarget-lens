@@ -35,14 +35,17 @@ import json
 import os
 import re
 import shutil
+import threading
 
 import numpy as np
 
 from . import __version__
 
+_SHAPES = threading.Lock()  # several motions saved side by side into one folder: one copies its shape file at a time
+
 EXT = {"bvh": ".bvh", "fbx": ".fbx", "amass": ".npz"}
 FORMAT_NAMES = {"bvh": "BVH", "fbx": "FBX", "amass": "AMASS SMPL-X npz"}
-FRAME_EPS = 1e-3  # of a frame (retlens.dataset.FRAME_EPS): a time this close to a frame is on it
+FRAME_EPS = 1e-2  # of a frame (retlens.dataset.FRAME_EPS): a time this close to a frame is on it
 # AMASS npz arrays that are not one row per frame even when their length happens to be the frame count
 AMASS_FIXED = frozenset({"betas", "gender", "num_betas", "surface_model_type", "mocap_framerate", "mocap_frame_rate",
                          "mocap_time_length", "markers_latent", "latent_labels", "labels", "v_template",
@@ -109,7 +112,7 @@ def planned_files(human, out_dir: str, names, labels: bool = False, props: bool 
 def frame_span(start_s: float, end_s: float, fps: float, frames: int) -> tuple[int, int]:
     """(first frame, frame after the last) of [start_s, end_s) in a motion of `frames` frames at fps: a frame on the
     edge is in when it is at or after the start and before the end (as retlens.dataset.cut_mask)."""
-    i0 = max(0, int(np.floor(float(start_s) * fps + FRAME_EPS)))
+    i0 = max(0, int(np.ceil(float(start_s) * fps - FRAME_EPS)))
     i1 = min(int(frames), int(np.ceil(float(end_s) * fps - FRAME_EPS)))
     return i0, max(i0, i1)
 
@@ -253,7 +256,8 @@ def save_human(human, out_dir: str, names, parts, *, labels=None, props: bool = 
                                       for (i0, i1), f, po in zip(spans, files, prop_out)],
                        props=sources, skip=skip, take=(human.meta or {}).get("take"))
         file_frames = [d["file_frames"] for d in done["person"]]
-    shape_used, note = _copy_shapes(shapes, out_dir) if sources else (None, "")
+    with _SHAPES:
+        shape_used, note = _copy_shapes(shapes, out_dir) if sources else (None, "")
     if note:
         notes.append(note)
     written = []
@@ -263,7 +267,7 @@ def save_human(human, out_dir: str, names, parts, *, labels=None, props: bool = 
                  "files": [os.path.abspath(path), *(os.path.abspath(p) for p in po)]}
         lab_file = None
         if labels is not None:
-            lab = dataset.slice_labels(labels, i0 / fps, i1 / fps, base + ".labels.csv")
+            lab = dataset.slice_labels(labels, i0 / fps, i1 / fps, base + ".labels.csv", fps)
             if lab.segments:
                 lab_file = entry["labels"] = save_csv(lab, base + ".labels.csv")
                 entry["label_seconds"] = dataset.label_seconds(lab)

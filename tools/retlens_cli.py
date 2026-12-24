@@ -381,7 +381,15 @@ def export(args) -> dict:
         raise ValueError(f"unknown --cut-kinds {', '.join(bad)} (one of {', '.join(KINDS)})")
     cut = dataset.CutOptions(qc=not args.no_cut_qc, kinds=kinds, falls=not args.no_cut_falls, pad_s=args.pad,
                              min_piece_s=args.min_piece) if args.cut else None
+    if args.only_trimmed and args.trims is None:
+        raise ValueError("--only-trimmed는 --trims와 함께 씁니다")
+    trimmed = None
+    if args.trims is not None:
+        from retlens import trims
+
+        trimmed = trims.ranges(trims.read_below(args.trims)[1])
     opts = dataset.ExportOptions(qc=args.qc, min_score=args.min_score, allow_falls=args.allow_falls, cut=cut,
+                                 trims=trimmed, only_trimmed=args.only_trimmed,
                                  formats=tuple(f.strip() for f in args.formats.split(",") if f.strip()),
                                  labels=not args.no_labels, range_s=tuple(args.range) if args.range else None)
     bopts = bt.BatchOptions(robot=args.robot or settings.robot_spec(), smooth=args.smooth, smpl_model_dir=_smpl(),
@@ -393,7 +401,8 @@ def export(args) -> dict:
     out = {"out": os.path.abspath(args.out), "manifest": os.path.join(os.path.abspath(args.out), dataset.MANIFEST),
            "totals": m["totals"], "excluded": m["excluded"],
            "clips": [{**{k: c.get(k) for k in ("files", "source", "start_s", "end_s", "duration_s", "qc", "labels")},
-                      **{k: c[k] for k in ("physics", "phys_error", "file_warnings") if c.get(k)}} for c in m["clips"]]}
+                      **{k: c[k] for k in ("trim_s", "physics", "phys_error", "file_warnings", "human_note")
+                         if c.get(k)}} for c in m["clips"]]}
     errors = sum(e["reason"].startswith(("읽지 못함", "내보내기 실패", "물리 검사 실패")) for e in m["excluded"])
     unchecked = m["totals"].get("phys_errors") or 0  # let in by --allow-falls although physics could not say
     out = api_core.jsonable(out)
@@ -677,15 +686,8 @@ def _trim_jobs(args, out_dir: str, rows: list) -> list:
     if args.range or args.remove or args.split or args.by_track or args.units or args.name:
         raise ValueError("--trims는 --range / --remove / --split / --by-track / --units / --name과 함께 쓰지 않습니다 "
                          "(표에 기록한 구간이 곧 조각)")
+    base, recs = tr.read_below(args.trims)
     table = os.path.abspath(args.trims)
-    if os.path.isdir(table):
-        table = os.path.join(table, tr.TABLE)
-    if not os.path.isfile(table):
-        raise FileNotFoundError(f"트리밍 표가 없습니다: {table}")
-    recs = tr.read(table)
-    if not recs:
-        raise ValueError(f"트리밍 표에 기록이 없습니다: {table}")
-    base = os.path.dirname(table)
     only = {tr.key(f): f for f in args.files}
     for k, f in only.items():
         if k not in recs:
@@ -938,9 +940,15 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--min-piece", type=float, default=1.0, metavar="S", help="--cut drops pieces shorter (default 1)")
     p.add_argument("--range", nargs=2, type=float, default=None, metavar=("START", "END"),
                    help="one motion: export only this time range (seconds)")
+    p.add_argument("--trims", default=None, metavar="TABLE",
+                   help="트리밍 table (retlens_trims.csv, or a folder: the ones in and below it): each motion recorded "
+                        "in it is only its recorded stretch, under its own name")
+    p.add_argument("--only-trimmed", action="store_true", help="with --trims: leave out the motions without a record")
     p.add_argument("--formats", default="npz", help="npz (default), csv (x y z qx qy qz qw + joints), pkl (GMR); comma. "
                                                     "physics beside one of them: each clip's MuJoCo harness result as "
-                                                    "<name>_sim.npz + _sim.json (50 Hz signals)")
+                                                    "<name>_sim.npz + _sim.json (50 Hz signals). human: the person's own "
+                                                    "file too, in its own format, cut the same way (alone with --qc "
+                                                    "FAIL: nothing is retargeted)")
     p.add_argument("--no-labels", action="store_true", help="without the motions' labels")
     p = sub.add_parser("summary", help="데이터셋 요약: length, label time and objects of motions (no retargeting)")
     p.add_argument("inputs", nargs="+", help="motion files or folders (searched below)")

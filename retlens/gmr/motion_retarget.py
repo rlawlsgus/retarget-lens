@@ -2,7 +2,8 @@
 # general_motion_retargeting/motion_retarget.py, MIT, see LICENSE in this folder). RetLens changes:
 # the IK limits go to solve_ik as limits=; the constructor also takes a compiled model and the
 # config dict (any robot, no shared tables); the velocity limit is keyed by joint name; it prints
-# nothing unless verbose.
+# nothing unless verbose; offset_human_data can take offsets worked out for every frame at once
+# (offsets_for, offset_frame).
 
 import mink
 import mujoco as mj
@@ -283,12 +284,31 @@ class GeneralMotionRetargeting:
 
         return human_data_global
     
+    offset_frame = None  # (offsets_for's result, frame index): the frame retargeted next, its offsets ready
+
+    def offsets_for(self, frames):
+        """offset_human_data's rotated quat and global position offset of each body for every frame at once: they
+        depend on the body's own quat alone, and one scipy Rotation per body and frame was a third of retargeting.
+        {body: (quats (T, 4), position offsets (T, 3))}, the same numbers frame by frame."""
+        out = {}
+        for body_name, rot_offset in self.rot_offsets1.items():
+            if not frames or not all(body_name in fr for fr in frames):
+                continue
+            quats = np.array([np.asarray(fr[body_name][1], dtype=np.float64) for fr in frames])
+            updated = (R.from_quat(quats, scalar_first=True) * rot_offset).as_quat(scalar_first=True)
+            out[body_name] = (updated, R.from_quat(updated, scalar_first=True).apply(self.pos_offsets1[body_name]))
+        return out
+
     def offset_human_data(self, human_data, pos_offsets, rot_offsets):
         """the pos offsets are applied in the local frame"""
         offset_human_data = {}
+        pre, i = self.offset_frame if self.offset_frame is not None and rot_offsets is self.rot_offsets1 else ({}, 0)
         for body_name in human_data.keys():
             pos, quat = human_data[body_name]
             offset_human_data[body_name] = [pos, quat]
+            if body_name in pre:
+                offset_human_data[body_name] = [pos + pre[body_name][1][i], pre[body_name][0][i]]
+                continue
             # apply rotation offset first
             updated_quat = (R.from_quat(quat, scalar_first=True) * rot_offsets[body_name]).as_quat(scalar_first=True)
             offset_human_data[body_name][1] = updated_quat

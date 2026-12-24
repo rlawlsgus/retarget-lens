@@ -2917,7 +2917,8 @@ class CorrectionPanel(QWidget):
 
     # ---------------------------------------------------------------- run
     def run(self, items: list[Item] | None = None) -> None:
-        if self._running:
+        if self._running:  # (추천 보정 찾기 on another motion meanwhile: said, not dropped without a word)
+            self.win.status("보정 효과: 다른 모션을 재는 중입니다. 끝나거나 멈춘 뒤 다시 하세요", 6000)
             return
         items = list(items) if items else self.chosen()
         if not items:
@@ -3026,8 +3027,8 @@ class CorrectionPanel(QWidget):
 
         h = [one(r, "harness_pct", lambda v: f"{v:.0f}%") for r in (a, b) if r is not None]
         n = [one(r, "harness_falls", lambda v: f"{int(round(v))}") for r in (a, b) if r is not None]
-        if not any(h):
-            return ""
+        if not any(h):  # the MuJoCo run failed: said, with why in the tooltip (_phys_cell)
+            return "재지 못함" if any(r is not None and r.get("harness_error") for r in (a, b)) else ""
         text = "체중 " + " → ".join(x or "–" for x in h)
         if any(x not in (None, "0") for x in n):
             text += " · 넘어짐 " + " → ".join(x or "–" for x in n)
@@ -3047,6 +3048,9 @@ class CorrectionPanel(QWidget):
                 color = RED if f1 > f0 else GREEN
         tips = []
         for label, r in ((("보정 없음", ref), (name, mine)) if ref is not None else (("", mine),)):
+            if r is not None and r.get("harness_error") and r.get("harness_falls") is None:
+                tips.append(f"{label}: 재지 못함 ({r['harness_error']})" if label else f"재지 못함 ({r['harness_error']})")
+                continue
             if r is None or r.get("harness_falls") is None:
                 continue
             notes, n = r.get("harness_fall_notes") or [], r.get("harness_falls") or 0
@@ -3614,13 +3618,16 @@ class DatasetPanel(QWidget):
                                 "가장 많아지는 보정을 찾아 씁니다. 표의 '자동 보정' 열에 어떤 보정인지, '보정 전 무결함 프레임' "
                                 "열에 보정 없이 몇 %였는지 나옵니다. 모션 하나에 몇 초 더 걸리고, 내보내기도 그 보정으로 씁니다")
         top.addWidget(self.correct)
+        for box in (self.physics, self.auto, self.correct):  # the table made with other options says so
+            box.toggled.connect(lambda _on: self._show_totals())
         self.start = QPushButton("시작")
         self.start.setToolTip("폴더의 모션을 리타게팅 메뉴의 보정(또는 모션마다 추천 보정)으로 리타게팅하고 잽니다. 처음 "
                               "리타게팅하는 모션은 하나에 수십 초, 계산해 둔 것은 바로 나옵니다")
         self.start.clicked.connect(self.run)
         top.addWidget(self.start)
         self.export_btn = QPushButton("내보내기...")
-        self.export_btn.setToolTip("기준을 넘는 모션을 한 폴더에 로봇 모션·라벨·manifest로 모읍니다(문제 구간을 잘라 낼 수 있음)")
+        self.export_btn.setToolTip("기준을 넘는 모션을 한 폴더에 로봇 모션·사람 모션·라벨·manifest로 모읍니다(트리밍 기록대로 자르고, 문제 구간을 잘라 낼 수 "
+                                   "있음)")
         self.export_btn.clicked.connect(self.export)
         top.addWidget(self.export_btn)
         self.trim_btn = QPushButton("트리밍")
@@ -3629,7 +3636,7 @@ class DatasetPanel(QWidget):
             "표의 모션을 하나씩 열어 앞뒤의 너무 긴 서 있기를 잘라 낼 곳을 정합니다. 열면 자를 곳이 미리 놓여 있습니다"
             f"(움직이기 {trims.PAD_S:g}초 전부터 멈추고 {trims.PAD_S:g}초 뒤까지). Q·W: 재생 위치에서 시작·끝 자르기(막대 끝을 "
             "끌어도 됨), PgDn: 기록하고 다음 모션, PgUp: 기록하고 이전 모션. 다른 줄을 두 번 눌러도 기록하고 넘어갑니다. "
-            f"구간은 폴더의 {trims.TABLE}에 쌓이고 원본 파일은 그대로입니다")
+            f"구간은 폴더의 {trims.TABLE}에 쌓이고 원본 파일은 그대로입니다. 그 구간대로 자른 파일은 '트리밍한 파일 저장'으로 만듭니다")
         self.trim_btn.toggled.connect(self._trim_toggled)
         top.addWidget(self.trim_btn)
         self.stop = QPushButton("멈춤")  # in 시작's place while it runs
@@ -3650,11 +3657,14 @@ class DatasetPanel(QWidget):
         menu = QMenu(more)
         menu.addAction("자동 라벨 규칙 파일...", lambda: self.win.pick_label_rules())
         menu.addSeparator()
+        self.a_trim_save = menu.addAction("트리밍한 파일 저장...", self.export_trimmed)
+        self.a_trim_save.setToolTip("트리밍을 기록한 모션을 남길 구간만 잘라 새 파일로 저장합니다")
         self.a_csv = menu.addAction("CSV로 저장...", self._save_csv)
         self.a_clear = menu.addAction("비우기", self._clear)
         self.a_clear.setToolTip("폴더 목록과 표를 비웁니다(계산해 둔 결과는 남아, 다시 돌리면 바로 나옵니다)")
         menu.setToolTipsVisible(True)
         menu.aboutToShow.connect(lambda: (self.a_csv.setEnabled(bool(self.model.rows)),
+                                          self.a_trim_save.setEnabled(not self._running and bool(self.folders)),
                                           self.a_clear.setEnabled(not self._running and bool(self.folders or self.model.rows))))
         more.setMenu(menu)
         top.addWidget(more)
@@ -3672,6 +3682,11 @@ class DatasetPanel(QWidget):
         self.trim_info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.trim_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
         tb.addWidget(self.trim_info, 1)
+        self.trim_save = QPushButton("트리밍한 파일 저장...")
+        self.trim_save.setToolTip("트리밍을 기록한 모션을 모두 남길 구간만 잘라 새 파일로 저장합니다(FBX는 소품 파일도 함께, 로봇 모션도 "
+                                  "고를 수 있음). 원본 파일은 그대로입니다")
+        self.trim_save.clicked.connect(self.export_trimmed)
+        tb.addWidget(self.trim_save)
         self.trim_bar.setVisible(False)
         lay.addWidget(self.trim_bar)
         self.headline = QLabel()  # the dataset's 무결함 프레임 (and before -> after with 자동 보정), once rows have it
@@ -3799,6 +3814,7 @@ class DatasetPanel(QWidget):
             self.trim_btn.setChecked(False)  # records the motion it is on
         self._cache_fill += 1
         self._from_cache = False
+        self._rows_opts = None
         self.folders = []
         self.model.clear()
         self._filled = set()
@@ -3861,7 +3877,7 @@ class DatasetPanel(QWidget):
         token, folders = self._cache_fill, list(self.folders)
         if not folders:
             return
-        opts = self.options()
+        opts = self._rows_opts = self.options()
 
         def work_():
             files = batch.motion_files([f for f in folders if os.path.isdir(f)])
@@ -3920,7 +3936,7 @@ class DatasetPanel(QWidget):
         if not files:
             self.win.status("일괄 처리: 모션 파일이 없습니다(폴더를 더하세요)", 5000)
             return
-        opts = self.options()
+        opts = self._rows_opts = self.options()
         if self.auto.isChecked() and not opts.rules:
             self.win.status("일괄 처리: 자동 라벨 규칙 파일이 없습니다(⋯ > 자동 라벨 규칙 파일...). 라벨 파일만 셉니다", 8000)
         self._cache_fill += 1  # a fill from the cache still going is dropped: this run gives the rows
@@ -3948,6 +3964,7 @@ class DatasetPanel(QWidget):
         self._stop, self._running, self._total = False, True, total
         self.start.setVisible(False)
         self.export_btn.setEnabled(False)
+        self.trim_save.setEnabled(False)
         self.stop.setEnabled(True)
         self.stop.setVisible(True)
         self.progress.setRange(0, total)
@@ -3961,35 +3978,66 @@ class DatasetPanel(QWidget):
         self.export_btn.setEnabled(True)
         self.stop.setVisible(False)
         self.progress.setVisible(False)
+        self.trim_show()
+
+    def _trims_of(self, files) -> dict[str, tuple[float, float]]:
+        """The 트리밍 records of these files ({file key: (start_s, end_s)}), read again from the folders' tables."""
+        self._load_trims()
+        self.trim_show()
+        keys = [trims.key(f) for f in files]
+        return trims.ranges({k: self._trims[k] for k in keys if k in self._trims})
 
     def export(self) -> None:
         """데이터셋 내보내기 (retlens.dataset) of the folders with this tab's options, in the background."""
+        title = "데이터셋 내보내기"
         if self._running:
             return
         files = batch.motion_files(self.folders)
         if not files:
-            self.win.status("데이터셋 내보내기: 모션 파일이 없습니다(폴더를 더하세요)", 5000)
+            self.win.status(f"{title}: 모션 파일이 없습니다(폴더를 더하세요)", 5000)
+            return
+        if not self.trim_record_now():
             return
         start = os.path.join(os.path.dirname(self.folders[0]), "dataset_export")
         dlg = export_dialogs.DatasetExportDialog(self, getattr(self.win, "settings", None), len(files),
-                                                 self.physics.isChecked(), start)
-        if dlg.exec() != QDialog.Accepted:
+                                                 self.physics.isChecked(), start, self._trims_of(files))
+        if dlg.exec() == QDialog.Accepted:
+            self._export(title, "내보내기 ", len(files), *dlg.values())
+
+    def export_trimmed(self) -> None:
+        """트리밍한 파일 저장: the motions with a 트리밍 record cut to it, as new files (the person's own file, robot
+        motions, or both), in the background."""
+        title = "트리밍한 파일 저장"
+        if self._running:
             return
-        out, eopts = dlg.values()
-        if not export_dialogs.confirm_folder(self, out, "데이터셋 내보내기"):
+        files = batch.motion_files(self.folders)
+        if not self.trim_record_now():
+            return
+        recorded = self._trims_of(files)
+        if not recorded:
+            self.win.status(f"{title}: 트리밍을 기록한 모션이 없습니다(트리밍을 켜고 PgDn으로 기록하세요)", 6000)
+            return
+        start = os.path.join(os.path.dirname(self.folders[0]), "trimmed_export")
+        dlg = export_dialogs.TrimExportDialog(self, getattr(self.win, "settings", None), len(files), recorded, start)
+        if dlg.exec() == QDialog.Accepted:
+            self._export(title, "저장 ", len(recorded), *dlg.values())
+
+    def _export(self, title: str, what: str, count: int, out: str, eopts: dataset.ExportOptions) -> None:
+        """Run the export the dialog gave in the background, its count in the progress bar."""
+        if not export_dialogs.confirm_folder(self, out, title):
             return
         try:
             opts = self.options()
             exporter = dataset.Exporter(opts, eopts, out, runner=self.runner(opts, self.win.scene.log),
                                         log=self.win.scene.log)
         except Exception as e:
-            QMessageBox.warning(self, "데이터셋 내보내기", f"{type(e).__name__}: {e}")
+            QMessageBox.warning(self, title, f"{type(e).__name__}: {e}")
             return
-        self._begin(len(files), "내보내기 ")
+        self._begin(count, what)
         folders = list(self.folders)
 
         def progress(done, total, name):
-            self.win.bridge.gui.emit(lambda: self.progress.setValue(done))
+            self.win.bridge.gui.emit(lambda: (self.progress.setMaximum(total), self.progress.setValue(done)))
 
         def work():
             result = None
@@ -3998,21 +4046,21 @@ class DatasetPanel(QWidget):
             except Exception as e:  # shown, never lost in the thread
                 result = {"error": f"{type(e).__name__}: {e}"}
             finally:
-                self.win.bridge.gui.emit(lambda: self._export_done(result, out))
+                self.win.bridge.gui.emit(lambda: self._export_done(result, out, title))
 
         threading.Thread(target=work, daemon=True, name="export").start()
 
-    def _export_done(self, m: dict | None, out: str) -> None:
+    def _export_done(self, m: dict | None, out: str, title: str = "데이터셋 내보내기") -> None:
         self._end()
         err = (m or {}).get("error", "?") if not m or m.get("error") else ""
-        if self._close_after(f"데이터셋 내보내기 {f'못함 ({err})' if err else '멈춤' if m.get('stopped') else '끝'}: {out}"):
+        if self._close_after(f"{title} {f'못함 ({err})' if err else '멈춤' if m.get('stopped') else '끝'}: {out}"):
             return
         if not m or m.get("error"):
-            QMessageBox.warning(self, "데이터셋 내보내기", f"내보내지 못했습니다: {(m or {}).get('error', '?')}")
+            QMessageBox.warning(self, title, f"내보내지 못했습니다: {(m or {}).get('error', '?')}")
             return
         text = export_dialogs.manifest_text(m)
-        self.win.status(f"데이터셋 내보내기 {'멈춤' if m.get('stopped') else '끝'}: {text.splitlines()[0]}", 10000)
-        export_dialogs.report(self, "데이터셋 내보내기",
+        self.win.status(f"{title} {'멈춤' if m.get('stopped') else '끝'}: {text.splitlines()[0]}", 10000)
+        export_dialogs.report(self, title,
                               f"{out}\n\n{text}\n\n뺀 것과 이유는 manifest.json의 excluded에 있습니다.",
                               out, self.win.open_path)
 
@@ -4061,6 +4109,7 @@ class DatasetPanel(QWidget):
         return True
 
     _total = 0  # files of the last run (or of the last fill from the cache)
+    _rows_opts = None  # the options the rows were made with (another 리타게팅 menu correction since: said)
     _from_cache = False  # the rows came from the cache (a work session opened), not from a run
 
     def _show_totals(self) -> None:
@@ -4083,6 +4132,8 @@ class DatasetPanel(QWidget):
         self.headline.setText(head)
         self.headline.setVisible(bool(head))
         n = len(self.model.rows)
+        if not self._running and self._rows_opts is not None and self._rows_opts != self.options():
+            parts.insert(0, "설정이 바뀌어 표는 이전 설정의 결과입니다(시작을 누르면 지금 설정으로 다시 계산)")
         if n < self._total and self._from_cache and not self._running:  # what the cache had for these options
             parts.insert(0, f"계산해 둔 결과 {n} / {self._total} (시작을 누르면 나머지를 계산)")
         elif n < self._total:  # still running, or stopped: how far it got
@@ -4170,9 +4221,30 @@ class DatasetPanel(QWidget):
     _trim_failed = False  # the file it is on did not open
 
     def trim_item(self) -> Item | None:
-        """The motion 트리밍 is on (None: off, still opening, or closed by the user)."""
+        """The motion 트리밍 is on (None: off, still opening, or closed by the user). 다시 리타게팅 (or 추천 보정
+        적용) puts a new motion in its place, with its name and file: that one is it from then on."""
         it = self._trim_item
-        return it if it is not None and it in self.win.scene.items else None
+        if it is None:
+            return None
+        items = self.win.scene.items
+        if it not in items:
+            k = trims.key(self._trim_file) if self._trim_file else None
+            it = next((x for x in items if x.label == it.label and k and trims.key(x.source) == k), None)
+            if it is None:
+                return None
+            self._trim_item = it
+        return it
+
+    def trim_record_now(self) -> bool:
+        """Closing the window, 새 작업 세션 or opening another session while 트리밍 is on: the motion it is on recorded,
+        as turning 트리밍 off does (it stays open). False when it could not be written (a box said why)."""
+        it = self.trim_item() if self.trim_btn.isChecked() else None
+        return it is None or self._trim_record(it)
+
+    def trim_opening(self) -> bool:
+        """트리밍 moved to a motion that is still opening (Q / W wait for it)."""
+        return bool(self.trim_btn.isChecked() and self._trim_file and self._trim_item is None and
+                    not self._trim_failed)
 
     def _load_trims(self) -> None:
         """The 트리밍 records of the folders' tables (a deeper folder's table wins, as trims.table_for writes there)."""
@@ -4307,6 +4379,11 @@ class DatasetPanel(QWidget):
         or unsaved label edits kept)."""
         it = self.trim_item()
         if it is None:
+            if self._trim_item is not None and self._trim_file:  # opened, then closed by the user (Delete)
+                name, rec = os.path.basename(self._trim_file), self._trims.get(trims.key(self._trim_file))
+                self.win.status(f"트리밍: {name}은(는) 닫혀 있어 다시 기록하지 않았습니다. 표에는 전에 기록한 "
+                                f"{trims.text(rec)}s가 남아 있습니다" if rec else
+                                f"트리밍: {name}은(는) 닫혀 있어 기록하지 않았습니다", 8000)
             self._trim_item = None
             return True
         if not self._trim_record(it):
@@ -4375,6 +4452,7 @@ class DatasetPanel(QWidget):
             text = f"{os.path.basename(self._trim_file)} 여는 중…"
         else:
             text = "줄을 두 번 누르거나 PgDn으로 시작합니다"
+        self.trim_save.setEnabled(not self._running and bool(self._trims or it is not None))
         self.trim_info.setText(f"기록 {done}/{len(files)} · {text} · Q·W: 재생 위치에서 시작·끝 자르기")
         self.trim_info.setToolTip(self.trim_info.text())
 
@@ -6531,6 +6609,9 @@ class EditorWindow(QMainWindow):
     def trim_here(self, side: str) -> None:
         """Q / W: the motion's start or end trimmed at the playhead (the 데이터셋 tab's 트리밍 motion while it is open,
         else the selected one)."""
+        if self.dataset.trim_opening():
+            self.status("트리밍: 다음 모션을 여는 중입니다. 열린 뒤에 다시 누르세요", 4000)
+            return
         it = self.dataset.trim_item() or self.selected
         if it is None or it not in self.scene.items:
             self.status("트리밍: 모션을 먼저 고르세요", 4000)
@@ -7116,6 +7197,8 @@ class EditorWindow(QMainWindow):
             self.scene.log(n)
         return [p for p in paths if _path_key(p) not in left], " · ".join(notes)
 
+    _drop_note = ""  # files dropped with motions that were not opened: said again once the motions have opened
+
     def _on_added(self, result) -> None:
         """add_paths' (file, its Item or why it did not open; None: 작업 취소 came first), or an Item the API opened
         (not one of the files counted in 열기 n/m)."""
@@ -7124,7 +7207,8 @@ class EditorWindow(QMainWindow):
             self._load_done += 1
             path, result = result
         if isinstance(result, Item):
-            self.status(f"추가됨: {result.label}", 5000)
+            note = getattr(self, "_drop_note", "")
+            self.status(f"추가됨: {result.label}" + (f" · {note}" if note else ""), 10000 if note else 5000)
             self.select(result)
             pending = self._pending_labels.pop(_path_key(result.source), None)
             if pending:  # dropped together with this very file
@@ -7147,6 +7231,7 @@ class EditorWindow(QMainWindow):
             if why is None:
                 self._load_cancelled += 1
         if self._loading == 0:  # the last file of what was opening
+            self._drop_note = ""
             if self._load_cancelled:
                 self.status(f"모션 열기를 멈췄습니다 (열지 않은 파일 {self._load_cancelled}개)", 8000)
             self._load_done = self._load_total = self._load_cancelled = 0
@@ -7222,6 +7307,8 @@ class EditorWindow(QMainWindow):
             paths = [self.project.files.item(i.row(), 0).data(Qt.UserRole) for i in self.project.files.selectedIndexes()
                      if i.column() == 0]
             notes = []
+        # what the drop left out stays said when the motions have opened (추가됨 replaced it a moment later)
+        self._drop_note = " · ".join(notes) if notes and paths else ""
         self.add_paths(paths)
         if notes:  # after add_paths' 불러오는 중 (the status bar's 열기 n/m still shows the files opening)
             self.status(" · ".join(notes), 10000)
@@ -7272,6 +7359,7 @@ class EditorWindow(QMainWindow):
     def set_retarget(self, **kw) -> None:
         """리타게팅 menu: the scene's settings for the human motions opened next."""
         r = self.scene.set_retarget(**kw)
+        self.dataset._show_totals()  # its table was made with the corrections before: said there
         text = retarget_text(*retarget_values(r))
         self.status(f"리타게팅 보정: {'끔' if text == '보정 없음' else text}. {RETARGET_NOTE}", 10000)
 
@@ -7435,6 +7523,8 @@ class EditorWindow(QMainWindow):
             self.hierarchy.refresh()
         if pending & {"items", "item"}:
             self.timeline.relayout()  # labels may have added or removed lanes
+        if "items" in pending:
+            self.dataset.trim_show()  # the 트리밍 motion closed (or put back by Ctrl+Z): its line says so
         self.refresh_analysis()  # the inspector too
         self._refresh_status()
         self.compare_panel.refresh()
@@ -7700,6 +7790,10 @@ class EditorWindow(QMainWindow):
                 return 499, "cancelled"
         mode = mode or "replace"
         if mode == "replace":
+            if interactive and not self._trim_record_or_ask("다른 작업 세션을 열까요"):
+                return 499, "cancelled"
+            if not interactive and not self.dataset.trim_record_now():
+                return 409, "the 트리밍 motion could not be recorded in its folder's table"
             if interactive and not self._confirm_session("다른 작업 세션을 열기"):
                 return 499, "cancelled"
             if interactive and not self.session_path and \
@@ -7877,8 +7971,17 @@ class EditorWindow(QMainWindow):
             self._carry = [e for e in self._carry_list() if e.get("file") not in gone]
             self._update_title()
 
+    def _trim_record_or_ask(self, go_on: str) -> bool:
+        """The 데이터셋 tab's 트리밍 motion recorded before the motions close; when that fails: go on anyway?"""
+        if self.dataset.trim_record_now():
+            return True
+        return QMessageBox.question(self, "트리밍 기록", f"지금 모션의 트리밍을 기록하지 못했습니다. 기록하지 않고 "
+                                                    f"{go_on}?") == QMessageBox.Yes
+
     def new_session(self) -> None:
         """새 작업 세션: the open motions closed (asked when the session or labels have unsaved changes)."""
+        if not self._trim_record_or_ask("새 작업 세션을 시작할까요"):
+            return
         if self._restore is not None:
             if self.confirm_unsaved and QMessageBox.question(self, "새 작업 세션", "작업 세션을 여는 중입니다. 멈추고 새로 "
                                                              "시작할까요? (지금까지의 작업은 자동 저장에 남습니다)") != QMessageBox.Yes:
@@ -7995,6 +8098,14 @@ class EditorWindow(QMainWindow):
             if pending:  # what was armed to run after that close (an update's restart, an uninstall) is undone too
                 self.updates.close_withdrawn()
 
+        if not asked and not self._trim_record_or_ask("종료할까요"):
+            cancel()
+            return
+        if not asked and getattr(self, "_saving_all", False) and self.confirm_unsaved and QMessageBox.question(
+                self, "다른 이름으로 저장", "다른 이름으로 저장이 아직 진행 중입니다. 지금 종료하면 아직 쓰지 않은 파일"
+                                    "(라벨, json, 사람 모션)은 저장되지 않습니다. 종료할까요?") != QMessageBox.Yes:
+            cancel()
+            return
         if not asked and self._restore is not None and self.confirm_unsaved and QMessageBox.question(
                 self, "작업 세션", "작업 세션을 여는 중입니다. 지금 끄면 아직 열지 않은 모션은 열지 않고, 지금까지의 "
                                  "작업은 자동 저장에 남깁니다. 끌까요?") != QMessageBox.Yes:

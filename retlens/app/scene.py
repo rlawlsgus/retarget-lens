@@ -1401,7 +1401,7 @@ class MotionScene:
             keep = [s for s in (old_labels.segments if old_labels is not None else []) if s.track != track]
             item.labels = motion_labels._edited(old_labels, keep + segs)
             undo = self.label_history.setdefault(item, {"undo": [], "redo": []})
-            n = len(undo["undo"])
+            last = undo["undo"][-1] if undo["undo"] else None  # (the count stays at UNDO_LIMIT once it is full)
         if not self.split_by_track(item, track, what):  # the same edges as before: the labels alone are one step
             with self.lock:
                 self._set_trim(item, old_trim)
@@ -1413,7 +1413,7 @@ class MotionScene:
             self._labels_changed(item)
             return True
         with self.lock:  # the undo step split_by_track pushed brings back the labels from before too
-            if len(undo["undo"]) == n + 1:
+            if undo["undo"] and undo["undo"][-1] is not last:
                 old, before, after, w, _trim = undo["undo"][-1]
                 undo["undo"][-1] = (old_labels, before, after, w, old_trim)
         return True

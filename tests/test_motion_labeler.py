@@ -46,6 +46,24 @@ def _pick_and_place(seconds=7.0, shape=True):
     return h
 
 
+def _drawer(seconds=7.5):
+    """The right hand reaches a drawer front (0.8-1.6 s), pulls it 0.25 m out (1.8-2.6 s), lets go (2.8-3.6 s),
+    reaches it again (4.0-4.8 s), pushes it back in (5.0-5.8 s) and lets go (6.0-6.8 s)."""
+    T = int(seconds * FPS)
+    t = np.arange(T) / FPS
+    s = lambda a, b: (0.5 - 0.5 * np.cos(np.pi * np.clip((t - a) / (b - a), 0, 1)))[:, None]  # noqa: E731
+    rest, a, out = np.array([0.08, -0.18, 0.95]), np.array([0.45, -0.20, 0.85]), np.array([-0.25, 0.0, 0.0])
+    w = rest + (a - rest) * s(0.8, 1.6) + out * s(1.8, 2.6) + (rest - a - out) * s(2.8, 3.6) \
+        + (a + out - rest) * s(4.0, 4.8) - out * s(5.0, 5.8) + (rest - a) * s(6.0, 6.8)
+    left = np.tile([0.08, 0.18, 0.95], (T, 1))
+    P = _joints(np.tile([0.0, 0.0, 0.95], (T, 1)), np.tile([0.0, 0.09, 0.08], (T, 1)),
+                np.tile([0.0, -0.09, 0.08], (T, 1)), wrists=(left, w))
+    h = SkeletonMotion("synth_drawer", SMPL, np.full(len(SMPL), -1), P, FPS)
+    pos = (a + [0.12, 0, -0.05]) + out * s(1.8, 2.6) - out * s(5.0, 5.8)
+    h.objects = [ObjectTrack("drawer_a", pos, np.tile(np.eye(3), (T, 1, 1)), *_box(0.10))]
+    return h
+
+
 def _at(lab, track, time):
     return next((s.label for s in lab.segments if s.track == track and s.start <= time < s.end), None)
 
@@ -104,3 +122,54 @@ def test_object_poses_at_30_fps_keep_tracking_gaps():
     assert np.allclose(pos[[0, 1, 3, 4], 0], [0, 2 / fps, 6 / fps, 8 / fps]) and np.isnan(pos[2]).all()
     assert np.allclose(rot[1], R[2], atol=1e-9) and np.isnan(rot[2]).all()
     assert np.allclose(rot[3] @ rot[3].T, np.eye(3), atol=1e-9)
+
+
+def test_a_drawer_is_opened_and_closed_like_a_door():
+    """A drawer slides out and back in level: opening and closing, never lifted, set down or carried."""
+    lab = autolabel.label_motion(_drawer(), autolabel.DEFAULT)
+    assert not lab.error, lab.error
+    assert _at(lab, "오른손", 2.2) == "열기" and _at(lab, "오른손", 5.4) == "닫기", lab.segments
+    assert _at(lab, "단계", 2.2) == "조작" and _at(lab, "단계", 5.4) == "조작"
+    assert not [s for s in lab.segments if s.track == "물체 사건"]
+    assert "운반" not in {s.label for s in lab.segments if s.track in ("오른손", "단계")}
+
+
+def test_a_door_opened_and_closed_in_one_grip():
+    """Opened, then closed again without letting go: 열기 up to where it turned back, 닫기 after (not 닫기 all along);
+    a small wobble in one direction stays what the grip did."""
+    from retlens.motion_labeler.object_state import open_close
+
+    op = np.r_[np.linspace(0, 1.4, 40), np.linspace(1.4, 0.0, 60)]
+    out = open_close(op, 0.1)
+    assert list(out[:39]) == ["열기"] * 39 and list(out[40:]) == ["닫기"] * 60
+    out = open_close(np.r_[np.linspace(1.4, 0.2, 30), np.linspace(0.2, 1.3, 30)], 0.1)  # closed, then opened again
+    assert out[0] == "닫기" and out[-1] == "열기"
+    op = np.r_[np.linspace(0, 1.0, 30), np.linspace(1.0, 0.95, 10)]
+    op[3] = np.nan
+    assert set(open_close(op, 0.1)) == {"열기"}
+
+
+def test_a_drawer_springing_back_or_a_door_not_quite_closed_at_first_is_not_turned_back():
+    """A drawer pulled to its end that settles a few cm back stays open: 열기 all along. A door a little open at the
+    first frame and closed past there is closed, not opened again; one that swings to both sides opens either way."""
+    from retlens.motion_labeler.object_state import open_close, opening
+
+    pulled = np.r_[np.linspace(0, 0.27, 30), np.linspace(0.27, 0.23, 15), np.full(15, 0.23)]
+    assert set(open_close(pulled, 0.025)) == {"열기"}
+    assert set(open_close(np.r_[np.linspace(1.0, 1.13, 10), np.linspace(1.13, 0.0, 50)], 0.1)) == {"닫기"}  # a nudge
+
+    def door(deg):
+        a = np.radians(deg)
+        R = np.tile(np.eye(3), (len(a), 1, 1))
+        R[:, 0, 0], R[:, 0, 1], R[:, 1, 0], R[:, 1, 1] = np.cos(a), -np.sin(a), np.sin(a), np.cos(a)
+        return opening("Door_1", np.zeros((len(a), 3)), R)
+
+    for side in (1, -1):
+        op = door(side * np.r_[np.linspace(0, 60, 30), np.linspace(60, -15, 60)])  # first frame 15 degrees open
+        assert abs(np.degrees(op[29]) - 75) < 1e-6 and abs(op[-1]) < 1e-9
+        assert set(open_close(op[30:], 0.1)) == {"닫기"}
+    both = np.degrees(door(np.r_[np.linspace(0, 70, 30), np.linspace(70, 0, 30), np.linspace(0, -70, 30)]))
+    assert abs(both[29] - 70) < 1e-6 and abs(both[59]) < 1e-6 and abs(both[-1] - 70) < 1e-6
+    xy = np.c_[np.r_[np.linspace(0, 0.3, 30), np.linspace(0.3, -0.04, 30)], np.zeros(60), np.zeros(60)]
+    slid = opening("Drawer_1", xy, np.tile(np.eye(3), (60, 1, 1)))
+    assert abs(slid[29] - 0.34) < 1e-9 and abs(slid[-1]) < 1e-9

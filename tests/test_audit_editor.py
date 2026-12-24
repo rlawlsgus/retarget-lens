@@ -186,6 +186,7 @@ def test_closing_while_the_dataset_tab_runs_waits_for_it(monkeypatch):
     ds._request_stop = lambda: (stops.append(1), setattr(ds, "_stop", True))
     win = types.SimpleNamespace(_close_pending=False, _restore=None, session_path="s.retlens", confirm_unsaved=True,
                                 _confirm_session=lambda what: confirms.append(what) or True, dataset=ds,
+                                _trim_record_or_ask=lambda what: True,
                                 status=lambda *a: None, scene=None, _carry_list=lambda: [],
                                 _fp=lambda: editor.work.fingerprint(None, []),
                                 updates=types.SimpleNamespace(stop_for_close=lambda: False,
@@ -235,6 +236,7 @@ def test_a_close_waiting_for_the_dataset_tab_asks_again_after_changes(monkeypatc
     ds._request_stop = lambda: setattr(ds, "_stop", True)
     win = types.SimpleNamespace(_close_pending=False, _restore=None, session_path="s.retlens", confirm_unsaved=True,
                                 _confirm_session=lambda what: confirms.append(what) or answer["ok"], dataset=ds,
+                                _trim_record_or_ask=lambda what: True,
                                 status=lambda *a: None, scene=None, _carry_list=lambda: [],
                                 _fp=lambda: editor.work.fingerprint(None, []),
                                 updates=types.SimpleNamespace(stop_for_close=lambda: closing.append(1) or False,
@@ -584,7 +586,7 @@ def test_physics_errors_show_in_the_dataset_tab(monkeypatch):
          "labelled": 0, "with_objects": 0}
     panel = types.SimpleNamespace(model=types.SimpleNamespace(rows=[{}, {}, {}]), _running=False, folders=["x"],
                                   _total=3, physics=types.SimpleNamespace(isChecked=lambda: True), summary=_W(),
-                                  headline=_W(), trim_show=lambda: None)
+                                  headline=_W(), trim_show=lambda: None, _rows_opts=None)
     monkeypatch.setattr(editor.batch, "totals", lambda rows: t)
     editor.DatasetPanel._show_totals(panel)  # totals from before phys_errors was counted
     assert "물리 오류" not in panel.summary.text
@@ -875,3 +877,22 @@ def test_a_video_of_a_failed_mujoco_run_says_it_failed(scene, monkeypatch, tmp_p
         job.state = "failed"
     finally:
         scene.remove(a)
+
+
+# ------------------------------------------------------------------------------ 트리밍 after 다시 리타게팅
+def test_trimming_follows_a_motion_retargeted_again():
+    """다시 리타게팅 puts a new motion (same name, same file) where the trimmed one was: 트리밍 goes on with it (Q / W
+    and PgDn used to say 모션을 먼저 고르세요 and moved on without recording); one of the same name from another file
+    is not it."""
+    class _Item:  # a scene's motions are told apart by identity, as Item is
+        def __init__(self, folder):
+            self.label, self.source = "shoot/walk_a", os.path.join(folder, "walk_a.bvh")
+
+    old, new, other = _Item("shoot"), _Item("shoot"), _Item("elsewhere")
+    scene = types.SimpleNamespace(items=[old])
+    panel = types.SimpleNamespace(_trim_item=old, _trim_file=old.source, win=types.SimpleNamespace(scene=scene))
+    assert editor.DatasetPanel.trim_item(panel) is old
+    scene.items = [other, new]
+    assert editor.DatasetPanel.trim_item(panel) is new and panel._trim_item is new
+    scene.items = [other]  # closed by the user
+    assert editor.DatasetPanel.trim_item(panel) is None

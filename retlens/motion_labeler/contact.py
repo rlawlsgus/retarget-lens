@@ -138,14 +138,14 @@ def _zone_median(x, d, band):
         return np.nanmedian(np.where(m, x, np.nan), axis=1)
 
 
-def part_distances(bones, objs, floor, cfg, chunk=48):
+def part_distances(bones, objs, floor, cfg, chunk=48, only=None):
     """부위 ~ 물체·바닥 거리와 닿은 자리의 속도.
     반환 dict
     - dist (P, N, T): 부위 점 ~ 물체 표면 최소 거리 (살 두께를 뺌). cap보다 멀면 cap
     - rel (P, N, T): 닿은 자리 부위 점의 물체 좌표계 속력 [m/s]
     - objv (P, N, T): 닿은 자리의 물체 점 속력 [m/s]
     - floor_h (P, T): 부위 가장 낮은 점 높이 − 바닥, floor_v (P, T): 바닥에 가장 가까운 자리 부위 점 속력
-    물체 pos·R이 NaN인 프레임은 NaN (추적 끊김)."""
+    물체 pos·R이 NaN인 프레임은 NaN (추적 끊김). only = 잴 부위 번호들 (없으면 전부, 나머지 부위는 NaN)."""
     P, N, T = len(PARTS), len(objs), bones.T
     cap, band = cfg["cap"], cfg["couple"]["band"]
     out = {k: np.full((P, N, T), np.nan, np.float32) for k in ("dist", "rel", "objv")}
@@ -162,7 +162,7 @@ def part_distances(bones, objs, floor, cfg, chunk=48):
         pts = bones.points(ip)
         c = slice(1, len(ip) - 1)
         for p, X in enumerate(pts):
-            if X.shape[1] == 0:
+            if X.shape[1] == 0 or (only is not None and p not in only):
                 continue
             r = rad[p][None, :]
             h = X[c, :, 2] - floor - r
@@ -190,15 +190,16 @@ def part_distances(bones, objs, floor, cfg, chunk=48):
     return out
 
 
-def object_distances(objs, fixed, floor, cfg, chunk=64):
+def object_distances(objs, fixed, floor, cfg, chunk=64, pairs=True):
     """물체 ~ 물체 표면 최소 거리 pair (N, N, T)와 받침 on (N, N, T): i의 닿은 자리가 i의 바닥 면이면 i가 j 위에 놓임.
-    물체 ~ 바닥 low (N, T): 물체 가장 낮은 점 − 바닥. 둘 다 고정물인 쌍은 재지 않는다 (inf)."""
+    물체 ~ 바닥 low (N, T): 물체 가장 낮은 점 − 바닥. 둘 다 고정물인 쌍은 재지 않는다 (inf).
+    pairs=False: low만 잼 (pair·on은 None, 물체가 많을 때 시간 대부분이 쌍 거리)."""
     oc = cfg["object"]
     N = len(objs)
     T = objs[0].pos.shape[0] if N else 0
     rng = np.random.default_rng(0)
-    pair = np.full((N, N, T), np.inf, np.float32)
-    on = np.zeros((N, N, T), dtype=bool)
+    pair = np.full((N, N, T), np.inf, np.float32) if pairs else None
+    on = np.zeros((N, N, T), dtype=bool) if pairs else None
     low = np.full((N, T), np.inf, np.float32)
     src = [o.pts if getattr(o, "fine", None) is None else o.fine for o in objs]
     samp = [s if len(s) <= oc["sample"] else s[rng.choice(len(s), oc["sample"], replace=False)] for s in src]
@@ -206,11 +207,14 @@ def object_distances(objs, fixed, floor, cfg, chunk=64):
     cap = cfg["cap"]
     for t0 in range(0, T, chunk):
         t = np.arange(t0, min(T, t0 + chunk))
-        still = [np.ptp(o.pos[t], axis=0).max() < 1e-4 and np.ptp(o.R[t], axis=0).max() < 1e-4 for o in objs]
         W = [samp[i] @ o.R[t].transpose(0, 2, 1) + o.pos[t][:, None] for i, o in enumerate(objs)]
         zmin = [w[:, :, 2].min(axis=1) for w in W]
         for i in range(N):
             low[i, t] = zmin[i] - floor
+        if not pairs:
+            continue
+        still = [np.ptp(o.pos[t], axis=0).max() < 1e-4 and np.ptp(o.R[t], axis=0).max() < 1e-4 for o in objs]
+        for i in range(N):
             for j in range(N):
                 if i == j or (fixed[i] and fixed[j]):
                     continue
@@ -226,8 +230,9 @@ def object_distances(objs, fixed, floor, cfg, chunk=64):
                 on[i, j, t] = (close & bottom).sum(axis=1) >= 0.5 * close.sum(axis=1).clip(1)
     for i, o in enumerate(objs):                                   # 추적이 끊긴 프레임은 NaN
         lost = ~(np.isfinite(o.pos).all(axis=1) & np.isfinite(o.R).all(axis=(1, 2)))
-        pair[i, :, lost] = np.nan
-        pair[:, i, lost] = np.nan
+        if pairs:
+            pair[i, :, lost] = np.nan
+            pair[:, i, lost] = np.nan
         low[i, lost] = np.nan
     return pair, on, low
 
